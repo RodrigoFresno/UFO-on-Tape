@@ -19,11 +19,13 @@
   #game{position:fixed;left:0;top:0;display:block;background:#000;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
   /* Real DOM button: iOS Safari only reliably shows the motion permission
      prompt from a click on a DOM element (proven on the demo, v7). */
-  #gyroBtn{position:fixed;z-index:10;display:none;flex-direction:column;align-items:center;justify-content:center;gap:1px;margin:0;padding:1px 6px;background:rgba(0,0,0,.85);color:#ffcc00;border:2px solid #ffcc00;border-radius:8px;font-family:monospace;font-weight:bold;letter-spacing:.5px;cursor:pointer;min-height:36px}
+  /* v15: discreet little pill (red REC-like dot + GIRO), only
+     shown while the iPhone still needs the one-time motion
+     authorization; once granted it disappears for good. */
+  #gyroBtn{position:fixed;z-index:10;display:none;flex-direction:row;align-items:center;justify-content:center;gap:5px;margin:0;padding:0 8px;background:rgba(0,0,0,.55);color:#ffcc00;border:1px solid rgba(255,204,0,.85);border-radius:999px;font-family:monospace;font-weight:bold;letter-spacing:1px;cursor:pointer;-webkit-tap-highlight-color:transparent}
   #gyroBtn:active{background:#ffcc00;color:#000}
   #gyroBtn[disabled]{opacity:.75}
-  #gyroBtn .gyroErr{color:#fff;font-weight:normal;letter-spacing:0;word-break:break-word}
-  #gyroBtn .gyroErr:empty{display:none}
+  #gyroBtn .gyroDot{width:7px;height:7px;border-radius:50%;background:#ff2a1a;flex:none}
   .sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 </style>
 </head>
@@ -31,7 +33,7 @@
 <h1 class="sr-only">UFO on Tape</h1>
 <p class="sr-only">Film the UFO for as long as you can: tap PLAY, allow motion access, and aim the phone to keep the UFO in frame.</p>
 <canvas id="game" width="480" height="320" aria-label="UFO on Tape"></canvas>
-<button id="gyroBtn" type="button"><span id="gyroBtnLabel">ATIVAR GIROSCÓPIO</span><span class="gyroErr" id="gyroBtnError"></span></button>
+<button id="gyroBtn" type="button" aria-label="Ativar giroscópio" title="Ativar giroscópio"><span class="gyroDot"></span><span id="gyroBtnLabel">GIRO</span></button>
 <script src="ios-img-0.js"></script>
 <script src="ios-img-1.js"></script>
 <script src="ios-img-2.js"></script>
@@ -57,7 +59,7 @@
    (v7): DOM-button permission, deviceorientation primary,
    devicemotion fallback, landscape fullscreen, portrait rotated,
    drag fallback. */
-var VERSION = "v14 iOS";
+var VERSION = "v15 iOS";
 var W = 480, H = 320;            // iPhone-era logical frame (3:2 landscape)
 var VW = 480;                    // visible logical width in game (widens)
 var CAM_MIN_X = 2, CAM_MIN_Y = 0, CAM_MAX_Y = 2680;
@@ -65,7 +67,6 @@ var canvas = document.getElementById("game");
 var ctx = canvas.getContext("2d");
 var gyroBtn = document.getElementById("gyroBtn");
 var gyroBtnLabel = document.getElementById("gyroBtnLabel");
-var gyroBtnError = document.getElementById("gyroBtnError");
 var gyroBtnSig = "";
 
 function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
@@ -227,12 +228,29 @@ var audio = {
   },
   startLoop:function(name,gain){
     if(this.loops[name]) return;
+    /* v15: never two tracks at once — starting a loop kills
+       every other loop first, whatever screen asked for it */
+    var self=this;
+    Object.keys(this.loops).forEach(function(n){
+      if(n!==name) self.stopLoop(n);
+    });
     var node = this.play(name,gain,true);
     if(node) this.loops[name] = node;
   },
   stopLoop:function(name){
     var node = this.loops[name];
-    if(node){ try{ node.src.stop(0); }catch(e){} delete this.loops[name]; }
+    if(node){
+      delete this.loops[name];
+      /* mute + disconnect BEFORE stop(): on iOS a looped
+         BufferSource stop can land late (or be swallowed while
+         the context is resuming), which is how the menu music
+         kept playing over the game. Cutting the gain node out
+         of the graph silences it in the same instant. */
+      try{ node.gain.gain.value = 0; }catch(e){}
+      try{ node.gain.disconnect(); }catch(e){}
+      try{ node.src.disconnect(); }catch(e){}
+      try{ node.src.stop(0); }catch(e){}
+    }
   },
   stopAllLoops:function(){
     var self=this;
@@ -435,15 +453,27 @@ var audio = {
     }catch(e){ return false; }
   }
 };
+/* v15 music arbiter: exactly one loop per screen, decided in
+   one place and re-asserted every frame (see frame()), so no
+   path — PLAY, losing, replay, back to menu, settings/scores,
+   buffers finishing decoding mid-transition — can leave the
+   menu music playing over the game or the final screen.
+   Menu music (UFO_2) belongs to the menu screens only; the
+   game has its car loop; intro/loading/flash/game-over are
+   silent as far as loops go (tape/CRT one-shots still play). */
+function desiredLoop(){
+  var sc = state.screen;
+  if(sc==="menu"||sc==="scores"||sc==="settings"||sc==="credits")
+    return { name:"UFO_2", gain:0.9 };
+  if(sc==="game") return { name:"car", gain:0.45 };
+  return null;
+}
 function syncLoops(){
-  if(state.screen==="menu"||state.screen==="scores"||state.screen==="settings"||
-     state.screen==="credits"||state.screen==="gameover"){
-    audio.stopLoop("car"); audio.startLoop("UFO_2",0.9);
-  } else if(state.screen==="game"){
-    audio.stopLoop("UFO_2"); audio.startLoop("car",0.45);
-  } else if(state.screen==="loading"){
-    audio.stopLoop("UFO_2");
-  }
+  var want = desiredLoop();
+  Object.keys(audio.loops).forEach(function(n){
+    if(!want || n!==want.name) audio.stopLoop(n);
+  });
+  if(want) audio.startLoop(want.name, want.gain);
 }
 
 /* ---- state ---- */
@@ -476,7 +506,11 @@ var gyro = { active:false, calibrated:false, pendingCalibrate:false,
   playStartedAt:0, permissionRequestedAt:0, requestCount:0,
   source:null, warningKind:null,
   motionCalibrated:false, motionYaw:0, motionPitch:0,
-  motionLastTs:0, motionAngle:90 };
+  motionLastTs:0, motionAngle:90,
+  /* v15 one-time authorization: flag shared on this origin so
+     the prototype in prototipo/ reads the same key and never
+     asks again after he authorized once here */
+  flagOk:(store.get("ufo-gyro-ok")==="1"), everWorked:false };
 function nowMs(){
   return (window.performance && performance.now) ? performance.now() : Date.now();
 }
@@ -682,6 +716,7 @@ function onOrientation(e, angleOverride){
   var aim = aimFromOrientation(e);
   if(!aim) return;
   gyro.orientationEvents++;
+  markGyroOk();
   gyro.lastOrientationAt = nowMs();
   var wasMotion = (gyro.source==="motion");
   gyro.source = "orientation";
@@ -732,6 +767,7 @@ function onMotion(e){
   if(!rr || typeof rr.alpha!=="number" || typeof rr.beta!=="number" ||
      typeof rr.gamma!=="number") return;
   gyro.motionEvents++;
+  markGyroOk();
   var now = nowMs();
   gyro.lastMotionAt = now;
   if(state.screen !== "game"){ gyro.motionLastTs = 0; return; }
@@ -810,6 +846,25 @@ function enterLandscapeFullscreen(){
   }catch(err){}
 }
 
+function markGyroOk(){
+  gyro.everWorked = true;
+  if(!gyro.flagOk){
+    gyro.flagOk = true;
+    store.set("ufo-gyro-ok","1");
+  }
+}
+function gyroNeedsPermission(){
+  var o = window.DeviceOrientationEvent, m = window.DeviceMotionEvent;
+  return !!((o && typeof o.requestPermission==="function") ||
+            (m && typeof m.requestPermission==="function"));
+}
+/* Already authorized (granted this session, sensors actually
+   flowing, flag from a previous visit, or no permission gate
+   on this platform): enter straight in, never ask again. */
+function gyroAlreadyOk(){
+  return gyro.flagOk || gyro.everWorked || gyroPermissionReady() ||
+         !gyroNeedsPermission();
+}
 /* Ask BOTH sensors synchronously inside the tap gesture (v7 lesson). */
 function requestSensorPermissions(){
   gyro.requestCount++;
@@ -831,6 +886,11 @@ function requestSensorPermissions(){
     if(p && typeof p.then==="function"){
       p.then(function(res){
         gyro[key]=(res==="granted"||res==="denied")?res:String(res||"unknown");
+        if(res==="granted") markGyroOk();
+        else if(res==="denied" && !gyro.everWorked){
+          gyro.flagOk=false;
+          try{ window.localStorage.removeItem("ufo-gyro-ok"); }catch(e2){}
+        }
         syncGyroButton();
       }, function(err){
         gyro[key]="error";
@@ -870,7 +930,7 @@ function gyroWarning(nowOverride){
     if(denied || ori==="error" || mot==="error") return settingsWarning();
     gyro.warningKind = "no-sensor";
     return { kind:"no-sensor", title:"GIROSCÓPIO BLOQUEADO",
-      lines:["toque em ATIVAR GIROSCÓPIO", gyroStatusText()] };
+      lines:["toque no botão GIRO", gyroStatusText()] };
   }
   gyro.warningKind = null;
   return null;
@@ -880,7 +940,8 @@ function gyroWarningRect(){
   return { x:(VW-w)/2, y:44, w:w, h:40 };
 }
 function gyroPermissionReady(){
-  return gyro.permissionOrientation==="granted" ||
+  return gyro.flagOk || gyro.everWorked ||
+         gyro.permissionOrientation==="granted" ||
          gyro.permissionOrientation==="not-required" ||
          gyro.permissionMotion==="granted" ||
          gyro.permissionMotion==="not-required";
@@ -898,31 +959,29 @@ function gyroPermissionErrorText(){
 function syncGyroButton(){
   if(!gyroBtn) return;
   computeLayout();
+  /* v15: the little GIRO pill only exists while authorization
+     is still missing — first menu (top-left corner), or in
+     game if the sensor never showed up (top centre, discreet
+     retry). Authorized once (flag/sensors flowing) = no
+     button at all, on this and every later opening. */
   var warning = (state.screen==="game") ? gyroWarning() : null;
-  var show = (state.screen==="menu" && !gyroPermissionReady()) ||
+  var show = (state.screen==="menu" && !gyroAlreadyOk()) ||
              (state.screen==="game" && !!warning);
   if(!show){
     if(gyroBtn.style.display!=="none") gyroBtn.style.display="none";
     gyroBtnSig="hidden";
     return;
   }
-  var err = gyroPermissionErrorText();
   var requesting = gyro.permissionOrientation==="requesting" ||
                    gyro.permissionMotion==="requesting";
-  var label = requesting ? "PEDINDO PERMISSÃO…" : "ATIVAR GIROSCÓPIO";
-  var r;
-  if(state.screen==="game"){
-    var gw = Math.max(210, Math.min(VW-170, 320));
-    r = { x:(VW-gw)/2, y:6, w:gw, h:err?34:28 };
-  } else {
-    /* top strip, tucked into the dark corner: never over the
-       menu buttons row at the bottom */
-    r = { x:6, y:6, w:172, h:err?30:24 };
-  }
-  var sig=[state.screen,view.rotated,view.scale,view.offX,view.offY,VW,label,err].join("|");
+  var label = requesting ? "…" : "GIRO";
+  var r = (state.screen==="game")
+    ? { x:(VW-52)/2, y:8, w:52, h:20 }
+    : { x:8, y:8, w:52, h:20 };
+  var sig=[state.screen,view.rotated,view.scale,view.offX,view.offY,VW,label].join("|");
   if(sig===gyroBtnSig) return;
   gyroBtnSig=sig;
-  var sc=view.scale, w=r.w*sc, h=Math.max(36,r.h*sc), cx, cy;
+  var sc=view.scale, w=r.w*sc, h=Math.max(28,r.h*sc), cx, cy;
   if(view.rotated){
     cx=view.offX+(H-(r.y+r.h/2))*sc;
     cy=view.offY+(r.x+r.w/2)*sc;
@@ -936,10 +995,8 @@ function syncGyroButton(){
   gyroBtn.style.left=(cx-w/2)+"px";
   gyroBtn.style.top=(cy-h/2)+"px";
   gyroBtn.style.transform=view.rotated?"rotate(90deg)":"none";
-  gyroBtn.style.fontSize=Math.max(11,(err?10:12)*sc)+"px";
-  gyroBtnError.style.fontSize=Math.max(9,8*sc)+"px";
+  gyroBtn.style.fontSize=Math.max(10,10*sc)+"px";
   gyroBtnLabel.textContent=label;
-  gyroBtnError.textContent=err;
   gyroBtn.disabled=requesting;
 }
 if(gyroBtn) gyroBtn.addEventListener("click", function(e){
@@ -964,7 +1021,8 @@ function retryGyroPermission(opts){
 /* PLAY: permissions already asked in the gesture; loading bar, then the
    game calibrates on the position the phone is held in. */
 function requestGyroAndStart(opts){
-  if(!opts || !opts.sensorPermissionRequested) requestSensorPermissions();
+  if((!opts || !opts.sensorPermissionRequested) && !gyroAlreadyOk())
+    requestSensorPermissions();
   gyro.calibrated=false; gyro.pendingCalibrate=true; gyro.active=false;
   gyro.source=null; gyro.motionCalibrated=false;
   gyro.motionYaw=0; gyro.motionPitch=0; gyro.motionLastTs=0;
@@ -1082,7 +1140,7 @@ canvas.addEventListener("pointerdown", function(e){
   var warning = (state.screen==="game") ? gyroWarning() : null;
   var wr = warning ? gyroWarningRect() : null;
   var warningTap = !!(warning && inRect(p,wr,4));
-  if(playTap || warningTap) requestSensorPermissions();
+  if((playTap && !gyroAlreadyOk()) || warningTap) requestSensorPermissions();
   audio.init();
   pointer.down=true; pointer.x=p.x; pointer.y=p.y; pointer.moved=0;
   pointer.warningTap=warningTap;
@@ -2270,23 +2328,8 @@ function drawGame(hideHud){
     ctx.fillText(state.subtitle,VW/2,H-16);
     ctx.restore();
   }
-  /* gyro blocked warning */
-  var warning=gyroWarning();
-  if(warning){
-    var r=gyroWarningRect();
-    ctx.fillStyle="rgba(0,0,0,0.78)"; ctx.fillRect(r.x,r.y,r.w,r.h);
-    ctx.strokeStyle="#ffcc00"; ctx.lineWidth=1.5;
-    ctx.strokeRect(r.x+0.75,r.y+0.75,r.w-1.5,r.h-1.5);
-    ctx.fillStyle="#ffcc00";
-    ctx.font="bold 13px monospace";
-    ctx.textAlign="center"; ctx.textBaseline="top";
-    ctx.fillText(warning.title,VW/2,r.y+4,r.w-8);
-    ctx.fillStyle="#fff"; ctx.font="10px monospace";
-    warning.lines.forEach(function(line,i){
-      ctx.fillText(line,VW/2,r.y+21+i*11,r.w-8);
-    });
-    ctx.textAlign="left";
-  }
+  /* v15: no giant gyro banner — if the sensor is blocked the
+     small GIRO pill (DOM button, top centre) is the retry */
 }
 /* The thin blue-cyan line/dot the tube dies into (v11, his
    video 8.5-8.8s): a little below the middle of the black
@@ -2354,7 +2397,7 @@ function drawCrtLine(w,alpha){
   }
   ctx.restore();
 }
-/* ---- v14 iOS: tape breaks, then the tube dies ----
+/* ---- v14 teste glitch: tape breaks, then the tube dies ----
    Recreated clean/HD from his VHS glitch compilation (tracking
    tears, grey static, vertical colour bars, VCR blue screen
    with "--:--" and white STOP). Everything blits the frozen
@@ -2705,6 +2748,7 @@ function frame(ts){
   } else if(state.screen==="gameover" && state.paperT<1){
     state.paperT=Math.min(1,state.paperT+dt/0.28);
   }
+  syncLoops();   /* v15: one track per screen, every frame */
   draw();
   requestAnimationFrame(frame);
 }
@@ -2746,6 +2790,8 @@ window.__UFOIOS__={
   retryGyroPermission:retryGyroPermission,
   gyroWarning:gyroWarning, gyroBtn:gyroBtn,
   syncGyroButton:syncGyroButton, gyroPermissionReady:gyroPermissionReady,
+  syncLoops:syncLoops, desiredLoop:desiredLoop,
+  gyroAlreadyOk:gyroAlreadyOk, markGyroOk:markGyroOk,
   isPlayTap:isPlayTap, version:VERSION,
   aimFromOrientation:aimFromOrientation,
   yawPitchFromAim:yawPitchFromAim, calibrateGyro:calibrateGyro,
