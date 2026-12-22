@@ -57,7 +57,7 @@
    (v7): DOM-button permission, deviceorientation primary,
    devicemotion fallback, landscape fullscreen, portrait rotated,
    drag fallback. */
-var VERSION = "v13 iOS";
+var VERSION = "v14 iOS";
 var W = 480, H = 320;            // iPhone-era logical frame (3:2 landscape)
 var VW = 480;                    // visible logical width in game (widens)
 var CAM_MIN_X = 2, CAM_MIN_Y = 0, CAM_MAX_Y = 2680;
@@ -347,6 +347,92 @@ var audio = {
       this.crtOffCount++;
       return true;
     }catch(e){ return false; }
+  },
+  /* Tape-breaking sound (v14 test), fired in finishRun as the
+     picture tears: a short burst of tracking static with the
+     pitch sagging like a VCR losing sync, a couple of dropout
+     ticks, a faint colour-bar hum, then the soft mechanical
+     thunk of STOP at ~0.67s. The CRT power-off sound still
+     fires later, exactly when the tube collapses (frame loop).
+     Same discreet level as playCrtOff. */
+  tapeGlitchCount:0,
+  playTapeGlitch:function(){
+    if(!this.ctx || !this.master) return false;
+    try{
+      if(this.ctx.state==="suspended") this.ctx.resume();
+      var ac=this.ctx, t0=ac.currentTime+0.001;
+      var out=ac.createGain(); out.gain.value=0.9;
+      out.connect(this.master);
+      if(!this.crtNoise){
+        var len=Math.floor(ac.sampleRate*0.75);
+        var buf=ac.createBuffer(1,len,ac.sampleRate);
+        var d=buf.getChannelData(0);
+        for(var i=0;i<len;i++) d[i]=Math.random()*2-1;
+        this.crtNoise=buf;
+      }
+      function noiseSrc(){
+        var s=ac.createBufferSource(); s.buffer=audio.crtNoise;
+        s.loop=true;
+        return s;
+      }
+      /* tracking static: band-passed noise, centre sagging and
+         wobbling as the tape loses sync, gone by the blue */
+      var stat=noiseSrc(), sbp=ac.createBiquadFilter(),
+          sg=ac.createGain();
+      sbp.type="bandpass"; sbp.Q.value=0.55;
+      sbp.frequency.setValueAtTime(3400,t0);
+      sbp.frequency.exponentialRampToValueAtTime(1500,t0+0.20);
+      sbp.frequency.exponentialRampToValueAtTime(2600,t0+0.34);
+      sbp.frequency.exponentialRampToValueAtTime(700,t0+0.50);
+      sg.gain.setValueAtTime(0.0001,t0);
+      sg.gain.exponentialRampToValueAtTime(0.075,t0+0.03);
+      sg.gain.exponentialRampToValueAtTime(0.05,t0+0.22);
+      sg.gain.exponentialRampToValueAtTime(0.09,t0+0.42);
+      sg.gain.exponentialRampToValueAtTime(0.0001,t0+0.62);
+      stat.connect(sbp); sbp.connect(sg); sg.connect(out);
+      stat.start(t0,0.1); stat.stop(t0+0.65);
+      /* pitch sag: the servo whine sliding down under the static */
+      var sag=ac.createOscillator(), sagG=ac.createGain();
+      sag.type="triangle";
+      sag.frequency.setValueAtTime(880,t0);
+      sag.frequency.exponentialRampToValueAtTime(392,t0+0.30);
+      sag.frequency.exponentialRampToValueAtTime(196,t0+0.48);
+      sagG.gain.setValueAtTime(0.0001,t0);
+      sagG.gain.exponentialRampToValueAtTime(0.020,t0+0.05);
+      sagG.gain.exponentialRampToValueAtTime(0.0001,t0+0.50);
+      sag.connect(sagG); sagG.connect(out);
+      sag.start(t0); sag.stop(t0+0.52);
+      /* dropout ticks as bands tear */
+      [0.09,0.21,0.33,0.44].forEach(function(off,j){
+        var tick=noiseSrc(), thp=ac.createBiquadFilter(),
+            kg=ac.createGain();
+        thp.type="highpass"; thp.frequency.value=2600;
+        kg.gain.setValueAtTime(0.045-j*0.006,t0+off);
+        kg.gain.exponentialRampToValueAtTime(0.0001,t0+off+0.022);
+        tick.connect(thp); thp.connect(kg); kg.connect(out);
+        tick.start(t0+off,0.2+j*0.09); tick.stop(t0+off+0.03);
+      });
+      /* faint colour-bar hum under the bars flash (0.42-0.67s) */
+      var hum=ac.createOscillator(), humG=ac.createGain();
+      hum.type="sine"; hum.frequency.value=1000;
+      humG.gain.setValueAtTime(0.0001,t0+0.42);
+      humG.gain.exponentialRampToValueAtTime(0.012,t0+0.45);
+      humG.gain.setValueAtTime(0.012,t0+0.63);
+      humG.gain.exponentialRampToValueAtTime(0.0001,t0+0.67);
+      hum.connect(humG); humG.connect(out);
+      hum.start(t0+0.42); hum.stop(t0+0.68);
+      /* STOP: soft mechanical thunk as the blue screen lands */
+      var thunk=ac.createOscillator(), tg=ac.createGain();
+      thunk.type="sine";
+      thunk.frequency.setValueAtTime(150,t0+0.67);
+      thunk.frequency.exponentialRampToValueAtTime(55,t0+0.76);
+      tg.gain.setValueAtTime(0.09,t0+0.67);
+      tg.gain.exponentialRampToValueAtTime(0.0001,t0+0.78);
+      thunk.connect(tg); tg.connect(out);
+      thunk.start(t0+0.67); thunk.stop(t0+0.80);
+      this.tapeGlitchCount++;
+      return true;
+    }catch(e){ return false; }
   }
 };
 function syncLoops(){
@@ -364,7 +450,8 @@ function syncLoops(){
 var state = {
   screen:"intro",        // intro|menu|scores|settings|credits|loading|game|flash|gameover
   time:0, introT:0, loadT:0, flashT:0, finalTime:0, newRecord:false,
-  crtSnap:null, paperT:1,
+  crtSnap:null, glitchSnap:null, glitchRed:null, glitchCyan:null,
+  stopSnap:null, paperT:1,
   elapsed:0, cam:{x:2000,y:1250}, camTarget:{x:2000,y:1250},
   baseCam:{x:2000,y:1250},
   ufo:{x:2150,y:1350,angle:0,targetAngle:0,speed:60,stoppedUntil:0,
@@ -456,23 +543,64 @@ function saveRecord(){
    horizontal stretch as it squeezes, colour fringe on the
    line, the ball breathing as it holds, a faint phosphor
    afterimage after it dies. Defeat transition only \u2014 no
-   gameplay glitch (v7). */
+   gameplay glitch (v7).
+   v14 TESTE (his glitch compilation video, recreated clean in
+   HD): losing now breaks the TAPE first, then the tube turns
+   off — ~0.42s of tracking tears/static/colour fringe on the
+   frozen scene (HUD gone with the signal), a ~0.25s flash of
+   vertical colour bars under noise, ~0.35s of VCR blue screen
+   with white "STOP", and only then the v13 CRT collapse
+   (the blue screen itself squeezes into the line/ball, with
+   the power-off sound fired as it starts) and the paper.
+   Total ~1.77s. Preview only until he approves it. */
 var CRT_OFF_DURATION = 0.75;   /* then paper fades in over ~0.28s */
+var GLITCH_TAPE_DURATION = 0.42;
+var GLITCH_BARS_DURATION = 0.25;
+var GLITCH_STOP_DURATION = 0.35;
+var GLITCH_TOTAL = GLITCH_TAPE_DURATION+GLITCH_BARS_DURATION+
+                   GLITCH_STOP_DURATION;          /* 1.02s */
+var FLASH_DURATION = GLITCH_TOTAL+CRT_OFF_DURATION;  /* ~1.77s */
+function tintCopy(src,color){
+  var c=document.createElement("canvas");
+  c.width=src.width; c.height=src.height;
+  var g=c.getContext("2d");
+  g.drawImage(src,0,0);
+  g.globalCompositeOperation="multiply";
+  g.fillStyle=color; g.fillRect(0,0,c.width,c.height);
+  g.globalCompositeOperation="destination-in";
+  g.drawImage(src,0,0);
+  return c;
+}
 function captureCrtSnapshot(){
-  /* Freeze the last game frame (scene + VHS + HUD) so the wash
-     can fade that exact picture out. Nothing else. */
+  /* Freeze the last game frame twice: with HUD (the approved
+     v13 picture) and without it (the scene the tape tears on,
+     HUD gone), plus red/cyan channel copies for the colour
+     fringe and the pre-rendered VCR blue STOP screen the tube
+     finally collapses. One-time cost at the moment of losing;
+     the glitch itself only blits these. */
   var main = ctx;
   try{
-    var c = document.createElement("canvas");
-    c.width = VW; c.height = H;
-    var g = c.getContext("2d");
-    ctx = g;
-    drawGame();
+    function snap(hideHud){
+      var c = document.createElement("canvas");
+      c.width = VW; c.height = H;
+      ctx = c.getContext("2d");
+      drawGame(hideHud);
+      return c;
+    }
+    state.crtSnap = snap(false);
+    state.glitchSnap = snap(true);
     ctx = main;
-    state.crtSnap = c;
+    state.glitchRed = tintCopy(state.glitchSnap,"#ff2a2a");
+    state.glitchCyan = tintCopy(state.glitchSnap,"#19d7ff");
+    var blue = document.createElement("canvas");
+    blue.width = VW; blue.height = H;
+    paintVcrBlue(blue.getContext("2d"));
+    state.stopSnap = blue;
   }catch(e){
     ctx = main;
-    state.crtSnap = null;
+    state.crtSnap = null; state.glitchSnap = null;
+    state.glitchRed = null; state.glitchCyan = null;
+    state.stopSnap = null;
   }
 }
 function finishRun(){
@@ -481,7 +609,9 @@ function finishRun(){
   captureCrtSnapshot();
   state.screen = "flash"; state.flashT = 0;
   audio.stopAllLoops();
-  audio.playCrtOff();   /* v13: click + falling whine, in sync */
+  /* v14 test: tape static now; the CRT power-off sound fires
+     in the frame loop when the collapse phase begins */
+  audio.playTapeGlitch();
   syncGyroButton();
 }
 /* ---- gyroscope (engine from the approved demo, v7) ----
@@ -1913,7 +2043,7 @@ function drawUfoSprite(t){
   layer(sharp,f1,sharpA*a1);
   ctx.restore();
 }
-function drawGame(){
+function drawGame(hideHud){
   var t=state.elapsed;
   updateVhs(t);
   ctx.fillStyle="#4f92e0"; ctx.fillRect(0,0,VW,H);
@@ -2087,6 +2217,10 @@ function drawGame(){
     ctx.fillStyle="rgba(2,8,20,"+powerDip.toFixed(3)+")";
     ctx.fillRect(0,0,VW,H);
   }
+  /* v14 glitch test: the frozen frame the tape breaks on has
+     no viewfinder HUD — REC/battery/counter vanish with the
+     signal, only the filmed scene tears. */
+  if(hideHud) return;
   /* viewfinder corners */
   ctx.save();
   ctx.strokeStyle="rgba(255,255,255,0.92)"; ctx.lineWidth=2.5;
@@ -2220,8 +2354,216 @@ function drawCrtLine(w,alpha){
   }
   ctx.restore();
 }
+/* ---- v14 iOS: tape breaks, then the tube dies ----
+   Recreated clean/HD from his VHS glitch compilation (tracking
+   tears, grey static, vertical colour bars, VCR blue screen
+   with "--:--" and white STOP). Everything blits the frozen
+   snapshots and the pre-rendered VHS tiles — a dozen slice
+   draws and a few pattern fills per frame, no filters, no
+   per-pixel work, so it cannot hitch the iPhone. Band offsets
+   are hashed from a 24fps step, so the tear jumps like tape
+   frames instead of smearing at 60fps. */
+function paintVcrBlue(g){
+  var grad=g.createLinearGradient(0,0,0,H);
+  grad.addColorStop(0,"#0000c4");
+  grad.addColorStop(0.55,"#0000a8");
+  grad.addColorStop(1,"#00008c");
+  g.fillStyle=grad; g.fillRect(0,0,VW,H);
+  /* faint horizontal banding of the VCR's blue field */
+  g.fillStyle="rgba(120,160,255,0.05)";
+  for(var y=0;y<H;y+=26) g.fillRect(0,y,VW,9);
+  g.fillStyle="rgba(0,0,40,0.16)";
+  for(var y2=2;y2<H;y2+=3) g.fillRect(0,y2,VW,1);
+  /* white OSD, top-left, like the end of his video */
+  g.fillStyle="#fff";
+  g.font="bold 21px 'Courier New', monospace";
+  g.textAlign="left"; g.textBaseline="top";
+  g.shadowColor="rgba(0,0,60,0.8)"; g.shadowBlur=3;
+  g.fillText("STOP",26,20);
+  /* unset clock, lower-left, from the blue screens mid-video */
+  g.font="bold 17px 'Courier New', monospace";
+  g.globalAlpha=0.85;
+  g.fillText("--:--",26,H-44);
+  g.globalAlpha=1; g.shadowBlur=0;
+}
+function drawStaticOverlay(alpha,seed){
+  initVhsTiles();
+  ctx.save();
+  ctx.globalAlpha=alpha;
+  ctx.fillStyle=vhsGrainPatterns[Math.abs(seed)%4];
+  ctx.translate(-Math.floor(battHash(seed*3+1)*160),
+                -Math.floor(battHash(seed*3+2)*160));
+  ctx.scale(0.55,0.55);
+  ctx.fillRect(0,0,(VW+160)/0.55,(H+160)/0.55);
+  ctx.restore();
+}
+function drawTapeGlitch(t){
+  var p=clamp(t/GLITCH_TAPE_DURATION,0,1);
+  var step=Math.floor(t*24);
+  var snap=state.glitchSnap||state.crtSnap;
+  ctx.fillStyle="#000"; ctx.fillRect(0,0,VW,H);
+  if(!snap){
+    ctx.fillStyle="#4f92e0"; ctx.fillRect(0,0,VW,H);
+  } else {
+    /* colour fringe: red/cyan channel copies split apart as
+       the sync goes, under the tearing picture */
+    var split=2+7*p+battHash(step+41)*3;
+    ctx.save();
+    ctx.globalCompositeOperation="screen";
+    ctx.globalAlpha=0.55;
+    if(state.glitchRed) ctx.drawImage(state.glitchRed,-split,0);
+    if(state.glitchCyan) ctx.drawImage(state.glitchCyan,split,0);
+    ctx.restore();
+    /* the picture tears sideways in horizontal bands, harder
+       and harder, and starts rolling down as sync is lost;
+       bands wrap around so no black gaps open at the edges */
+    var roll=p*p*30;
+    var y=0, band=0;
+    while(y<H){
+      var bh=Math.min(H-y,14+battHash(step*17+band*7)*40);
+      var r=battHash(step*29+band*13);
+      var off=(r-0.5)*2*(5+58*p)*(battHash(step*7+band*3)<0.38?1:0.16);
+      ctx.drawImage(snap,0,y,VW,bh,off,y+roll,VW,bh);
+      if(off>0) ctx.drawImage(snap,0,y,VW,bh,off-VW,y+roll,VW,bh);
+      else if(off<0) ctx.drawImage(snap,0,y,VW,bh,off+VW,y+roll,VW,bh);
+      if(roll>0) ctx.drawImage(snap,0,y,VW,bh,off,y+roll-H,VW,bh);
+      y+=bh; band++;
+    }
+  }
+  /* two tracking bands racing up the frame: wavy streak noise
+     with a bright torn edge, like the reference frames */
+  initVhsTiles();
+  for(var i=0;i<2;i++){
+    var bandH=30+i*16;
+    var bandY=H+40-((t*640+i*190)%(H+bandH+80));
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0,bandY,VW,bandH); ctx.clip();
+    ctx.fillStyle="rgba(225,232,240,"+(0.13+0.24*p).toFixed(3)+")";
+    ctx.fillRect(0,bandY,VW,bandH);
+    ctx.globalAlpha=0.72;
+    ctx.fillStyle=vhsStreakPattern;
+    ctx.translate(-Math.floor(battHash(step+i*31)*256),bandY-6);
+    ctx.fillRect(0,0,VW+256,bandH+36);
+    ctx.restore();
+    ctx.save();
+    ctx.fillStyle="rgba(255,255,255,0.75)";
+    for(var x=0;x<VW;x+=16)
+      ctx.fillRect(x,bandY+Math.sin(x*0.05+step*1.7+i*2)*2.4,16,1.6);
+    ctx.fillStyle="rgba(0,0,0,0.45)";
+    ctx.fillRect(0,bandY+bandH-2,VW,2);
+    ctx.restore();
+  }
+  /* static invades, and a grey noise field eats up from the
+     bottom edge as the tape gives up */
+  drawStaticOverlay(0.10+0.36*p,step);
+  var eatH=p*p*86;
+  if(eatH>3){
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0,H-eatH,VW,eatH); ctx.clip();
+    ctx.fillStyle="rgba(38,40,44,0.88)";
+    ctx.fillRect(0,H-eatH,VW,eatH);
+    ctx.globalAlpha=0.75;
+    ctx.fillStyle=vhsStreakPattern;
+    ctx.translate(-Math.floor(battHash(step+77)*256),H-eatH-4);
+    ctx.fillRect(0,0,VW+256,eatH+36);
+    ctx.restore();
+  }
+  /* green error blocks stepping in from the right, as in the
+     reference's tracking failure; a black dropout band now
+     and then */
+  if(p>0.42 && step%3!==2){
+    ctx.save();
+    ctx.fillStyle="rgba(0,225,0,0.82)";
+    var gw=26+Math.floor(battHash(step+91)*30);
+    ctx.fillRect(VW-gw,H*0.52,gw,20);
+    ctx.fillRect(VW-gw-22,H*0.52+20,gw*0.7,16);
+    ctx.fillRect(VW-gw+8,H*0.52+36,gw*0.55,14);
+    ctx.restore();
+  }
+  if(battHash(step+99)<0.30){
+    ctx.fillStyle="rgba(0,0,0,0.85)";
+    ctx.fillRect(0,battHash(step+55)*H*0.8,VW,9+battHash(step+56)*20);
+  }
+  /* fine scanlines over the wreck */
+  ctx.fillStyle="rgba(0,0,0,0.14)";
+  for(var sy=2;sy<H;sy+=3) ctx.fillRect(0,sy,VW,1);
+}
+var COLOR_BARS=["#f4f4f4","#e8e600","#00d8d8","#00c800",
+                "#d800c8","#d80000","#0000c8","#050505"];
+function paintColorBars(g,dx){
+  var bw=VW/COLOR_BARS.length;
+  for(var i=0;i<COLOR_BARS.length;i++){
+    g.fillStyle=COLOR_BARS[i];
+    g.fillRect(dx+i*bw-1,0,bw+2,H);
+  }
+  /* soft bleed between bars, like tape chroma */
+  g.globalAlpha=0.16;
+  for(i=1;i<COLOR_BARS.length;i++){
+    var grad=g.createLinearGradient(dx+i*bw-7,0,dx+i*bw+7,0);
+    grad.addColorStop(0,COLOR_BARS[i-1]);
+    grad.addColorStop(1,COLOR_BARS[i]);
+    g.fillStyle=grad;
+    g.fillRect(dx+i*bw-7,0,14,H);
+  }
+  g.globalAlpha=1;
+}
+function drawColorBars(t){
+  var p=clamp(t/GLITCH_BARS_DURATION,0,1);
+  var step=Math.floor(t*24)+40;
+  paintColorBars(ctx,(battHash(step)-0.5)*4);
+  /* one torn band where the bars jump sideways */
+  var tearY=battHash(step+3)*H*0.75, tearH=9+battHash(step+4)*16;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0,tearY,VW,tearH); ctx.clip();
+  paintColorBars(ctx,8+battHash(step+5)*14);
+  ctx.restore();
+  ctx.fillStyle="rgba(255,255,255,0.65)";
+  ctx.fillRect(0,tearY,VW,1.4);
+  /* noise and a tracking streak over the bars, settling as
+     the flash ends */
+  drawStaticOverlay(0.15-0.07*p,step);
+  initVhsTiles();
+  ctx.save();
+  var bandY=H-((t*520)%(H+60));
+  ctx.beginPath(); ctx.rect(0,bandY,VW,26); ctx.clip();
+  ctx.globalAlpha=0.55;
+  ctx.fillStyle=vhsStreakPattern;
+  ctx.translate(-Math.floor(battHash(step+8)*256),bandY-5);
+  ctx.fillRect(0,0,VW+256,62);
+  ctx.restore();
+  ctx.fillStyle="rgba(0,0,0,0.13)";
+  for(var sy=2;sy<H;sy+=3) ctx.fillRect(0,sy,VW,1);
+}
+function drawVcrStop(t){
+  if(state.stopSnap) ctx.drawImage(state.stopSnap,0,0);
+  else paintVcrBlue(ctx);
+  /* the blue field still breathes tape noise, calming down
+     before the tube dies */
+  var p=clamp(t/GLITCH_STOP_DURATION,0,1);
+  drawStaticOverlay(0.09*(1-p)+0.03,Math.floor(t*24)+80);
+  initVhsTiles();
+  ctx.save();
+  var bandY=H-((t*300)%(H+50));
+  ctx.beginPath(); ctx.rect(0,bandY,VW,20); ctx.clip();
+  ctx.globalAlpha=0.30*(1-p);
+  ctx.fillStyle=vhsStreakPattern;
+  ctx.translate(-Math.floor(battHash(Math.floor(t*24)+83)*256),bandY-5);
+  ctx.fillRect(0,0,VW+256,56);
+  ctx.restore();
+}
 function drawFlash(){
-  var t=state.flashT, snap=state.crtSnap;
+  var ft=state.flashT;
+  /* v14 test: tape glitch -> colour bars -> VCR blue STOP ->
+     the approved v13 tube collapse (of the blue screen) */
+  if(ft<GLITCH_TAPE_DURATION){ drawTapeGlitch(ft); return; }
+  if(ft<GLITCH_TAPE_DURATION+GLITCH_BARS_DURATION){
+    drawColorBars(ft-GLITCH_TAPE_DURATION); return;
+  }
+  if(ft<GLITCH_TOTAL){
+    drawVcrStop(ft-GLITCH_TAPE_DURATION-GLITCH_BARS_DURATION);
+    return;
+  }
+  var t=ft-GLITCH_TOTAL, snap=state.stopSnap||state.crtSnap;
   var cy=H*0.575;   /* where the tube dies, a little below middle */
   ctx.fillStyle="#000"; ctx.fillRect(0,0,VW,H);
   if(t<0.16){
@@ -2351,8 +2693,13 @@ function frame(ts){
   } else if(state.screen==="game"){
     updateGame(dt);
   } else if(state.screen==="flash"){
+    var prevFlashT=state.flashT;
     state.flashT+=dt;
-    if(state.flashT>=CRT_OFF_DURATION){
+    /* v14 test: the power-off sound fires the instant the
+       tube collapse begins, after the glitch/bars/STOP */
+    if(prevFlashT<GLITCH_TOTAL && state.flashT>=GLITCH_TOTAL)
+      audio.playCrtOff();
+    if(state.flashT>=FLASH_DURATION){
       state.screen="gameover"; state.paperT=0; syncLoops();
     }
   } else if(state.screen==="gameover" && state.paperT<1){
@@ -2416,6 +2763,13 @@ window.__UFOIOS__={
   menuButtonRect:menuButtonRect, buttons:MENU_BUTTONS,
   settingsRects:settingsRects, finishRun:finishRun,
   crtOffDuration:CRT_OFF_DURATION, drawFlash:drawFlash,
+  glitchTapeDuration:GLITCH_TAPE_DURATION,
+  glitchBarsDuration:GLITCH_BARS_DURATION,
+  glitchStopDuration:GLITCH_STOP_DURATION,
+  glitchTotal:GLITCH_TOTAL, flashDuration:FLASH_DURATION,
+  drawTapeGlitch:drawTapeGlitch, drawColorBars:drawColorBars,
+  drawVcrStop:drawVcrStop,
+  playTapeGlitch:function(){ return audio.playTapeGlitch(); },
   playCrtOff:function(){ return audio.playCrtOff(); },
   batteryFlicker:batteryFlicker, cameraPowerDip:cameraPowerDip,
   captureCrtSnapshot:captureCrtSnapshot,
