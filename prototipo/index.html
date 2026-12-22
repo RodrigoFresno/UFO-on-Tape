@@ -52,8 +52,7 @@
    All art and sounds extracted from the original UOT.exe. */
 
 
-
-var VERSION = "v10 giro";
+var VERSION = "v11 giro";
 var W = 320, H = 240;   // original logical frame; VW widens it for landscape
 var VW = 320;           // visible logical width (>= W), height stays H
 var CAM_MIN_X = 2, CAM_MAX_X = 3758, CAM_MIN_Y = 0, CAM_MAX_Y = 2484;
@@ -874,6 +873,88 @@ if(window.addEventListener) window.addEventListener("keydown", function(e){
   if(e.key === "Escape" && state.screen === "game"){ saveRecord(); toMenu(); }
 });
 
+/* ---- edge-swipe back to the main game ("../") ----
+   No visible icon or overlay (it must not sit over gameplay): swipe in
+   from the left edge toward the right, or from the right edge toward
+   the left, and the prototype returns to the main game's start screen.
+   Works on every screen (menu, game, ejected). The gesture is checked
+   in physical pixels and in design (logical) coordinates, so it follows
+   the visible landscape frame even when the window is portrait and the
+   frame is drawn rotated -- the visual left/right edges are then the
+   physical top/bottom edges. A narrow 24px start zone plus more than
+   80px of mostly-horizontal travel keeps ordinary drag-aiming from the
+   middle of the screen from ever triggering it. */
+var EDGE_SWIPE_ZONE_PX = 24;
+var EDGE_SWIPE_DIST_PX = 80;
+function edgeSwipeAxis(start, delta, edgeHigh, zone, dist){
+  if(Math.abs(delta) <= dist) return false;
+  if(start >= -zone && start <= zone && delta > 0) return true;
+  if(start >= edgeHigh - zone && start <= edgeHigh + zone && delta < 0)
+    return true;
+  return false;
+}
+function edgeSwipeShouldGoBack(start, current, winW, winH,
+                               logicalW, scale, rotated){
+  var dx = current.clientX - start.clientX;
+  var dy = current.clientY - start.clientY;
+  if(Math.abs(dx) > Math.abs(dy) * 1.2 &&
+     edgeSwipeAxis(start.clientX, dx, winW,
+                   EDGE_SWIPE_ZONE_PX, EDGE_SWIPE_DIST_PX))
+    return true;
+  // Rotated frame: the visual left/right edges are the physical
+  // top/bottom edges of the device, so those count too.
+  if(rotated && Math.abs(dy) > Math.abs(dx) * 1.2 &&
+     edgeSwipeAxis(start.clientY, dy, winH,
+                   EDGE_SWIPE_ZONE_PX, EDGE_SWIPE_DIST_PX))
+    return true;
+  if(!scale || scale <= 0 || !logicalW) return false;
+  var ldx = current.designX - start.designX;
+  var ldy = current.designY - start.designY;
+  if(Math.abs(ldx) <= Math.abs(ldy) * 1.2) return false;
+  return edgeSwipeAxis(start.designX, ldx, logicalW,
+                       EDGE_SWIPE_ZONE_PX / scale,
+                       EDGE_SWIPE_DIST_PX / scale);
+}
+var edgeSwipe = { id: null, start: null, logicalW: 0, scale: 1,
+                  rotated: false, fired: false };
+if(window.addEventListener){
+  window.addEventListener("pointerdown", function(e){
+    if(edgeSwipe.id !== null) return;
+    var p = toDesign(e);
+    edgeSwipe.id = (e.pointerId === undefined ? 0 : e.pointerId);
+    edgeSwipe.start = { clientX: e.clientX, clientY: e.clientY,
+                        designX: p.x, designY: p.y };
+    edgeSwipe.logicalW = view.logicalW;
+    edgeSwipe.scale = view.scale;
+    edgeSwipe.rotated = view.rotated;
+    edgeSwipe.fired = false;
+  }, true);
+  window.addEventListener("pointermove", function(e){
+    if(edgeSwipe.id === null || edgeSwipe.fired || !edgeSwipe.start) return;
+    var id = (e.pointerId === undefined ? 0 : e.pointerId);
+    if(id !== edgeSwipe.id) return;
+    var p = toDesign(e);
+    var current = { clientX: e.clientX, clientY: e.clientY,
+                    designX: p.x, designY: p.y };
+    if(edgeSwipeShouldGoBack(edgeSwipe.start, current,
+                             window.innerWidth || 0,
+                             window.innerHeight || 0,
+                             edgeSwipe.logicalW, edgeSwipe.scale,
+                             edgeSwipe.rotated)){
+      edgeSwipe.fired = true;
+      window.location.href = "../";
+    }
+  }, true);
+  var edgeSwipeEnd = function(e){
+    var id = (e.pointerId === undefined ? 0 : e.pointerId);
+    if(id === edgeSwipe.id){
+      edgeSwipe.id = null; edgeSwipe.start = null; edgeSwipe.fired = false;
+    }
+  };
+  window.addEventListener("pointerup", edgeSwipeEnd, true);
+  window.addEventListener("pointercancel", edgeSwipeEnd, true);
+}
+
 /* ---- game logic ---- */
 var TREE_VARIANTS = ["tree_0","tree_4","tree_8","tree_8","tree_10","tree_12","tree_16","tree_20","tree_22","tree_24","tree_26","tree_28"];
 var BUILDING_VARIANTS = ["building_0","building_12","building_8","building_12","building_16","building_20","building_24","building_28"];
@@ -1094,7 +1175,11 @@ function drawSpriteScaled(name, x, y, w, h){
 function drawMenu(){
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, W, H);
-  // Tape at its original size and place (300x225, centre near y = 107).
+  // Tape at its original size and place (300x225, centre near y = 107);
+  // v10: sprite revitalized in HD (1200x900, same cassette, label and
+  // handwriting), drawn into the same 300x225 box. No back-link overlay
+  // exists in this prototype, in the menu or over gameplay; returning to
+  // the main game is the invisible edge-swipe gesture (v11).
   drawSpriteScaled("tape", 10, -5.5, 300, 225);
   // Discreet build marker (plus permission state once asked), so a
   // stale cached copy is obvious at a glance.
@@ -1361,6 +1446,7 @@ window.__UFO__ = {
   gyroOk: function(){ return gyroOkFlag; },
   gyroPermissionErrorText: gyroPermissionErrorText,
   isPlayTap: isPlayTap, version: VERSION,
+  edgeSwipeShouldGoBack: edgeSwipeShouldGoBack,
   aimFromOrientation: aimFromOrientation,
   yawPitchFromAim: yawPitchFromAim, calibrateGyro: calibrateGyro,
   effectiveScreenAngle: effectiveScreenAngle, computeLayout: computeLayout,
