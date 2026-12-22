@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>UFO on Tape</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<meta name="apple-mobile-web-app-title" content="UFO on Tape">
+
+<style>
+  html,body{margin:0;padding:0;background:#000;width:100%;height:100%;overflow:hidden;overscroll-behavior:none}
+  body{position:fixed;inset:0}
+  #game{position:fixed;left:0;top:0;display:block;background:#000;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+</style>
+</head>
+<body>
+<canvas id="game" width="320" height="240" aria-label="UFO on Tape"></canvas>
+<script src="img-0.js"></script>
+<script src="img-1.js"></script>
+<script src="img-2.js"></script>
+<script src="img-3.js"></script>
+<script src="img-4.js"></script>
+<script src="img-5.js"></script>
+<script src="img-6.js"></script>
+<script src="snd-0.js"></script>
+<script src="snd-1.js"></script>
+<script src="snd-2.js"></script>
+<script src="snd-3.js"></script>
+<script src="snd-4.js"></script>
+<script src="snd-5.js"></script>
+<script src="snd-6.js"></script>
+<script src="snd-7.js"></script>
+<script>
+"use strict";
+/* UFO on Tape — faithful port of Nicolai Troshinsky's PC prototype (MMF2, 320x240).
+   Mouse replaced by the phone gyroscope, as in the iOS version.
+   All art and sounds extracted from the original UOT.exe. */
+var IMG=Object.assign({},window.__IMG0,window.__IMG1,window.__IMG2,window.__IMG3,window.__IMG4,window.__IMG5,window.__IMG6);
+var SND=Object.assign({},window.__SND0,window.__SND1,window.__SND2,window.__SND3,window.__SND4,window.__SND5,window.__SND6,window.__SND7);
+
+var W = 320, H = 240;   // original logical frame; VW widens it for landscape
+var VW = 320;           // visible logical width (>= W), height stays H
+var CAM_MIN_X = 2, CAM_MAX_X = 3758, CAM_MIN_Y = 0, CAM_MAX_Y = 2484;
+var canvas = document.getElementById("game");
+var ctx = canvas.getContext("2d");
+/* Layout: the game is always landscape and fills the screen. If the window
+   itself is portrait (the host app may not rotate), the landscape frame is
+   drawn rotated 90 degrees clockwise, so turning the phone sideways makes
+   it upright and full-screen. If the window is already landscape, it is
+   drawn normally. Either way the field of view widens past 320 instead of
+   stretching the picture. */
+var view = { winW: 0, winH: 0, rotated: false, scale: 1, offX: 0, offY: 0, dpr: 1 };
+function camMaxX(){ return Math.max(CAM_MIN_X, Math.min(CAM_MAX_X, 4500 - VW)); }
+function clampCamX(v){ return clamp(v, CAM_MIN_X, camMaxX()); }
+function startCamX(){ return clampCamX(2160 - VW / 2); }  // original view centre
+
+function clamp(v, a, b){ return v < a ? a : (v > b ? b : v); }
+function rand(n){ return Math.floor(Math.random() * n); }
+function wrap180(a){ while(a > 180) a -= 360; while(a < -180) a += 360; return a; }
+function fmtTime(s){
+  s = Math.max(0, Math.floor(s));
+  var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  function p(n){ return (n < 10 ? "0" : "") + n; }
+  return h + ":" + p(m) + ":" + p(ss);
+}
+
+/* ---- safe storage (never let it throw / kill boot) ---- */
+var store = {
+  get: function(k){ try { return window.localStorage.getItem(k); } catch(e){ return null; } },
+  set: function(k, v){ try { window.localStorage.setItem(k, v); } catch(e){} }
+};
+var bestRecord = parseFloat(store.get("ufoOnTapeRecord") || "0") || 0;
+
+/* ---- images ---- */
+var images = {};
+Object.keys(IMG).forEach(function(name){
+  var im = new Image();
+  im.src = IMG[name];
+  images[name] = im;
+});
+function img(name){ return images[name]; }
+function imgReady(im){ return im && im.complete && im.naturalWidth > 0; }
+
+/* ---- audio: WebAudio buffers decoded once on first tap ---- */
+var audio = {
+  ctx: null, master: null, buffers: {}, decoding: false, ready: false,
+  loops: {}, ambient: 0,
+  init: function(){
+    if(this.ctx){ if(this.ctx.state === "suspended") this.ctx.resume(); return; }
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if(!AC) return;
+    try {
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 1;
+      this.master.connect(this.ctx.destination);
+      if(this.ctx.state === "suspended") this.ctx.resume();
+      this.decodeAll();
+    } catch(e){ this.ctx = null; }
+  },
+  decodeAll: function(){
+    if(this.decoding || !this.ctx) return;
+    this.decoding = true;
+    var self = this, names = Object.keys(SND), pending = names.length;
+    names.forEach(function(name){
+      var b64 = SND[name].split(",")[1] || "";
+      var bin = atob(b64), bytes = new Uint8Array(bin.length);
+      for(var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      self.ctx.decodeAudioData(bytes.buffer.slice(0), function(buf){
+        self.buffers[name] = buf;
+        if(--pending === 0){ self.ready = true; syncLoops(); }
+      }, function(){ if(--pending === 0){ self.ready = true; syncLoops(); } });
+    });
+  },
+  play: function(name, gain, loop){
+    if(!this.ctx || !this.buffers[name]) return null;
+    try {
+      var src = this.ctx.createBufferSource();
+      src.buffer = this.buffers[name];
+      src.loop = !!loop;
+      var g = this.ctx.createGain();
+      g.gain.value = gain;
+      src.connect(g); g.connect(this.master);
+      src.start(0);
+      return { src: src, gain: g };
+    } catch(e){ return null; }
+  },
+  startLoop: function(name, gain){
+    if(this.loops[name]) return;
+    var node = this.play(name, gain, true);
+    if(node) this.loops[name] = node;
+  },
+  stopLoop: function(name){
+    var node = this.loops[name];
+    if(node){ try { node.src.stop(0); } catch(e){} delete this.loops[name]; }
+  },
+  stopAllLoops: function(){
+    var self = this;
+    Object.keys(this.loops).forEach(function(n){ self.stopLoop(n); });
+  },
+  ambientPlay: function(name, gain){
+    if(!this.ctx || !this.buffers[name] || this.ambient >= 3) return;
+    var self = this, node = this.play(name, gain, false);
+    if(node){
+      this.ambient++;
+      node.src.onended = function(){ self.ambient = Math.max(0, self.ambient - 1); };
+    }
+  }
+};
+function syncLoops(){
+  if(state.screen === "menu"){ audio.stopLoop("car"); audio.startLoop("UFO_2", 0.9); }
+  else if(state.screen === "game"){ audio.stopLoop("UFO_2"); audio.startLoop("car", 0.45); }
+  else { audio.stopAllLoops(); }
+}
+
+/* ---- state ---- */
+var state = {
+  screen: "menu",          // menu | game | ejected
+  menuMode: "normal",      // normal | options | macro
+  time: 0,                 // global clock for animations
+  // game
+  elapsed: 0, cam: { x: 2000, y: 1250 }, camTarget: { x: 2000, y: 1250 },
+  baseCam: { x: 2000, y: 1250 },
+  ufo: { x: 2150, y: 1350, angle: 0, targetAngle: 0, speed: 60, stoppedUntil: 0 },
+  battery: 3, drainAcc: 0, gameOverAt: -1,
+  skyOff: { x: 120, y: 70 }, carOff: { x: 170, y: 120 }, noiseOff: { x: 0, y: 0 },
+  scenery: [], birds: [], birdPlacerY: 16,
+  speedBand: -1, speedRoll: 0,
+  timers: {}
+};
+var gyro = { active: false, calibrated: false, pendingCalibrate: false,
+             heading0: 0, pitch0: 0, last: null };
+var PX_PER_DEG_X = 3756 / 80;   // full world width across ~80 degrees of yaw
+var PX_PER_DEG_Y = 2484 / 60;   // full world height across ~60 degrees of pitch
+
+var MENU_BUTTONS = [
+  { name: "play",       x: 47,  y: 184, modes: ["normal"] },
+  { name: "options",    x: 117, y: 184, modes: ["normal", "options"] },
+  { name: "fullscreen", x: 162, y: 184, modes: ["options"] },
+  { name: "macro",      x: 184, y: 184, modes: ["normal", "options", "macro"] },
+  { name: "eject",      x: 247, y: 184, modes: ["normal"] }
+];
+
+function resetTimers(){
+  state.timers = { jitter: 0, ufoDir: 0, spawnTree: 0, spawnBuilding: 0,
+                   bird: 0, birdY: 0, snd5: 0, snd11: 0, snd22: 0, stopRoll: 0 };
+}
+
+function startGame(){
+  state.screen = "game";
+  state.elapsed = 0;
+  state.cam = { x: startCamX(), y: 1250 };
+  state.camTarget = { x: startCamX(), y: 1250 };
+  state.baseCam = { x: startCamX(), y: 1250 };
+  state.ufo = { x: 2150, y: 1350, angle: Math.random() * Math.PI * 2,
+                targetAngle: Math.random() * Math.PI * 2, speed: 60, stoppedUntil: 0 };
+  state.battery = 3; state.drainAcc = 0; state.gameOverAt = -1;
+  state.skyOff = { x: 120, y: 70 }; state.carOff = { x: 170, y: 120 };
+  state.noiseOff = { x: 0, y: 0 };
+  state.scenery = []; state.birds = []; state.birdPlacerY = 16;
+  state.speedBand = -1; state.speedRoll = 0;
+  resetTimers();
+  syncLoops();
+}
+function toMenu(){
+  state.screen = "menu";
+  state.menuMode = "normal";
+  syncLoops();
+}
+function saveRecord(){
+  if(state.elapsed > bestRecord){
+    bestRecord = state.elapsed;
+    store.set("ufoOnTapeRecord", String(bestRecord));
+  }
+}
+
+/* ---- gyroscope ----
+   The camera follows where the phone is aimed: the forward vector through
+   the screen, derived from alpha/beta/gamma. Heading/pitch of that vector
+   mean the same thing however the phone is held, so the axes stay correct
+   both when the window is native landscape and when the frame is drawn
+   rotated inside a portrait window. Turning right moves the camera right;
+   aiming up moves it up. Calibration happens on the play tap. */
+function aimFromOrientation(e){
+  if(!e || e.alpha === null || e.alpha === undefined ||
+     e.beta === null || e.beta === undefined ||
+     e.gamma === null || e.gamma === undefined) return null;
+  var a = e.alpha * Math.PI / 180, b = e.beta * Math.PI / 180,
+      g = e.gamma * Math.PI / 180;
+  // Device z axis (out of the screen) in earth coords, W3C rotation matrix;
+  // the aim direction is its opposite.
+  var zx = Math.cos(a) * Math.sin(g) + Math.sin(a) * Math.sin(b) * Math.cos(g);
+  var zy = Math.sin(a) * Math.sin(g) - Math.cos(a) * Math.sin(b) * Math.cos(g);
+  var zz = Math.cos(b) * Math.cos(g);
+  return {
+    heading: Math.atan2(-zx, -zy) * 180 / Math.PI,
+    pitch: Math.asin(clamp(-zz, -1, 1)) * 180 / Math.PI
+  };
+}
+function calibrateGyro(aim){
+  gyro.heading0 = aim.heading; gyro.pitch0 = aim.pitch;
+  gyro.calibrated = true; gyro.pendingCalibrate = false; gyro.active = true;
+}
+function onOrientation(e){
+  var aim = aimFromOrientation(e);
+  if(!aim) return;
+  gyro.last = { alpha: e.alpha, beta: e.beta, gamma: e.gamma,
+                heading: aim.heading, pitch: aim.pitch };
+  if(state.screen !== "game") return;
+  if(gyro.pendingCalibrate || !gyro.calibrated) calibrateGyro(aim);
+  if(!gyro.active) return;
+  var dHeading = wrap180(aim.heading - gyro.heading0);
+  var dPitch = aim.pitch - gyro.pitch0;
+  state.camTarget.x = clampCamX(state.baseCam.x + dHeading * PX_PER_DEG_X);
+  state.camTarget.y = clamp(state.baseCam.y - dPitch * PX_PER_DEG_Y,
+                            CAM_MIN_Y, CAM_MAX_Y);
+}
+if(window.addEventListener) window.addEventListener("deviceorientation", onOrientation, false);
+
+/* Best-effort native landscape fullscreen. Inside the host app this may be
+   refused; the rotated rendering above is the fallback that always works. */
+function enterLandscapeFullscreen(){
+  try {
+    var el = document.documentElement, p = null;
+    if(!document.fullscreenElement && el.requestFullscreen){
+      try { p = el.requestFullscreen({ navigationUI: "hide" }); }
+      catch(err){ p = el.requestFullscreen(); }
+    } else if(!document.fullscreenElement && el.webkitRequestFullscreen){
+      el.webkitRequestFullscreen();
+    }
+    var lock = function(){
+      try {
+        if(window.screen && screen.orientation && screen.orientation.lock){
+          var q = screen.orientation.lock("landscape");
+          if(q && q.catch) q.catch(function(){});
+        }
+      } catch(err){}
+    };
+    if(p && p.then) p.then(lock).catch(function(){});
+    else lock();
+  } catch(err){}
+}
+
+function requestGyroAndStart(){
+  gyro.calibrated = false; gyro.pendingCalibrate = true; gyro.active = false;
+  var DOE = window.DeviceOrientationEvent;
+  if(DOE && typeof DOE.requestPermission === "function"){
+    DOE.requestPermission().then(function(res){
+      if(res === "granted" && gyro.last) calibrateGyro(gyro.last);
+    }).catch(function(){ /* drag fallback stays available */ });
+  } else if(gyro.last){
+    calibrateGyro(gyro.last);
+  }
+  enterLandscapeFullscreen();
+  startGame();
+}
+
+/* ---- input: single tap / drag, no synthetic clicks ---- */
+var pointer = { down: false, x: 0, y: 0, startX: 0, startY: 0, moved: 0 };
+function toDesign(e){
+  // Inverse of the draw transform, including the 90-degree rotation used
+  // when the window is portrait. Returns logical frame coordinates.
+  if(view.rotated){
+    return { x: (e.clientY - view.offY) / view.scale,
+             y: H - (e.clientX - view.offX) / view.scale };
+  }
+  return { x: (e.clientX - view.offX) / view.scale,
+           y: (e.clientY - view.offY) / view.scale };
+}
+function menuTap(p){
+  for(var i = 0; i < MENU_BUTTONS.length; i++){
+    var b = MENU_BUTTONS[i];
+    if(b.modes.indexOf(state.menuMode) < 0) continue;
+    var r = menuButtonRect(b);
+    // generous hit area around the drawn button
+    if(p.x >= r.x - 6 && p.x <= r.x + r.size + 6 &&
+       p.y >= r.y - 6 && p.y <= r.y + r.size + 6){
+      if(b.name === "play"){ requestGyroAndStart(); }
+      else if(b.name === "options"){
+        state.menuMode = (state.menuMode === "options") ? "normal" : "options";
+      } else if(b.name === "macro"){
+        state.menuMode = (state.menuMode === "macro") ? "normal" : "macro";
+      } else if(b.name === "fullscreen"){
+        try {
+          if(document.fullscreenElement) document.exitFullscreen();
+          else enterLandscapeFullscreen();
+        } catch(err){}
+      } else if(b.name === "eject"){
+        state.screen = "ejected";
+        audio.stopAllLoops();
+      }
+      return;
+    }
+  }
+}
+canvas.addEventListener("pointerdown", function(e){
+  e.preventDefault();
+  audio.init();
+  var p = toDesign(e);
+  pointer.down = true; pointer.x = p.x; pointer.y = p.y;
+  pointer.startX = p.x; pointer.startY = p.y; pointer.moved = 0;
+  if(state.screen === "menu") menuTap(p);
+  else if(state.screen === "ejected"){ toMenu(); }
+});
+canvas.addEventListener("pointermove", function(e){
+  if(!pointer.down || state.screen !== "game") return;
+  e.preventDefault();
+  var p = toDesign(e);
+  var dx = p.x - pointer.x, dy = p.y - pointer.y;
+  pointer.x = p.x; pointer.y = p.y;
+  pointer.moved += Math.abs(dx) + Math.abs(dy);
+  if(pointer.moved > 2){
+    // Drag fallback / fine adjustment: shift the calibration base.
+    state.baseCam.x = clampCamX(state.baseCam.x + dx * 9);
+    state.baseCam.y = clamp(state.baseCam.y + dy * 9, CAM_MIN_Y, CAM_MAX_Y);
+    if(!gyro.active){
+      state.camTarget.x = state.baseCam.x;
+      state.camTarget.y = state.baseCam.y;
+    } else if(gyro.last){
+      onOrientation({ alpha: gyro.last.alpha, beta: gyro.last.beta, gamma: gyro.last.gamma });
+    }
+  }
+});
+function pointerEnd(e){
+  if(!pointer.down) return;
+  pointer.down = false;
+  if(state.screen === "game" && pointer.moved <= 2){
+    var p = toDesign(e);
+    // Tap on the time counter (bottom-right) = Escape, back to menu.
+    if(p.x >= VW - 100 && p.x <= VW - 4 && p.y >= 188 && p.y <= 234){
+      saveRecord();
+      toMenu();
+    }
+  }
+}
+canvas.addEventListener("pointerup", pointerEnd);
+canvas.addEventListener("pointercancel", function(){ pointer.down = false; });
+if(window.addEventListener) window.addEventListener("keydown", function(e){
+  if(e.key === "Escape" && state.screen === "game"){ saveRecord(); toMenu(); }
+});
+
+/* ---- game logic ---- */
+var TREE_VARIANTS = ["tree_0","tree_4","tree_8","tree_8","tree_10","tree_12","tree_16","tree_20","tree_22","tree_24","tree_26","tree_28"];
+var BUILDING_VARIANTS = ["building_0","building_12","building_8","building_12","building_16","building_20","building_24","building_28"];
+var BIRD_DIRS = [0, 8, 16, 24];
+
+function spawnDenominator(t){
+  if(t < 30) return 7; if(t < 60) return 6; if(t < 120) return 5;
+  if(t < 180) return 4; return 3;
+}
+function ufoSpeedValue(t){
+  if(t < 5) return 60;
+  if(t < 10) return 2;
+  if(t < 20) return 10;
+  var bases = [10, 20, 40, 50, 60, 70, 80, 90, 100];
+  var band = Math.min(bases.length - 1, Math.floor((t - 20) / 20));
+  if(band !== state.speedBand){ state.speedBand = band; state.speedRoll = rand(20); }
+  return bases[band] + state.speedRoll;
+}
+function ufoJitterAmp(t){
+  if(t < 10) return 5; if(t < 30) return 10; if(t < 60) return 15;
+  if(t < 90) return 20; if(t < 120) return 30; if(t < 140) return 40;
+  if(t < 160) return 50; if(t < 180) return 60; return 70;
+}
+function ufoStage(t){ return Math.min(39, Math.floor(t / 8)); }
+function ufoImageName(t){ return "ufo_" + Math.max(1, ufoStage(t)); }
+
+function every(key, interval, dt){
+  state.timers[key] += dt;
+  if(state.timers[key] >= interval){ state.timers[key] -= interval; return true; }
+  return false;
+}
+
+function updateGame(dt){
+  state.elapsed += dt;
+  var t = state.elapsed, u = state.ufo;
+
+  // camera smoothing toward gyro/drag target
+  var k = 1 - Math.exp(-dt * 18);
+  state.cam.x += (state.camTarget.x - state.cam.x) * k;
+  state.cam.y += (state.camTarget.y - state.cam.y) * k;
+
+  // handheld jitter every 50 ms
+  if(every("jitter", 0.05, dt)){
+    state.skyOff.x = clamp(state.skyOff.x + (Math.random() - Math.random()) * 10, 60, 180);
+    state.skyOff.y = clamp(state.skyOff.y + (Math.random() - Math.random()) * 10, -60, 200);
+    state.carOff.x = clamp(state.carOff.x + (Math.random() - Math.random()) * 20, 40, 300);
+    state.carOff.y = clamp(state.carOff.y + (Math.random() - Math.random()) * 20, 40, 200);
+    state.noiseOff.x = (Math.random() - Math.random()) * 20;
+    state.noiseOff.y = (Math.random() - Math.random()) * 20;
+    // UFO position jitter, growing with time
+    var amp = ufoJitterAmp(t);
+    if(state.gameOverAt < 0){
+      u.x += (Math.random() - Math.random()) * amp;
+      u.y += (Math.random() - Math.random()) * Math.min(amp, 60);
+    }
+    // scenery / bird jitter
+    state.scenery.forEach(function(s){
+      s.jx = (Math.random() - Math.random()) * (s.kind === "tree" ? 20 : 10);
+      s.jy = (Math.random() - Math.random()) * (s.kind === "tree" ? 20 : 10);
+    });
+    state.birds.forEach(function(b){
+      b.jx = (Math.random() - Math.random()) * 10;
+      b.jy = (Math.random() - Math.random()) * 10;
+    });
+  }
+
+  // UFO direction re-roll every 2 s
+  if(every("ufoDir", 2, dt)) u.targetAngle = Math.random() * Math.PI * 2;
+  // edge steering back inside
+  if(u.x < 800 || u.x > 4000 || u.y < 400 || u.y > 2600){
+    u.targetAngle = Math.atan2(1500 - u.y, 2250 - u.x) + (Math.random() - 0.5) * 0.6;
+  }
+  // possible stop after 60 / 120 s in the central area
+  if(every("stopRoll", 1, dt) && t > 60 && state.gameOverAt < 0 &&
+     u.x > 300 && u.x < 3200 && u.y > 300 && u.y < 2600){
+    var denom = t < 120 ? 5 : (t < 180 ? 4 : 3);
+    if(rand(denom) === 1) u.stoppedUntil = t + 2;
+  }
+  // turn smoothly toward target direction, then move
+  var da = wrap180((u.targetAngle - u.angle) * 180 / Math.PI) * Math.PI / 180;
+  u.angle += clamp(da, -dt * 3, dt * 3);
+  u.speed = ufoSpeedValue(t);
+  if(state.gameOverAt < 0 && t >= u.stoppedUntil){
+    var px = u.speed * 3.5; // MMF Ball speed units -> px/s
+    u.x += Math.cos(u.angle) * px * dt;
+    u.y += Math.sin(u.angle) * px * dt;
+  }
+  u.x = clamp(u.x, 0, 4400); u.y = clamp(u.y, 0, 2900);
+
+  // battery: refills while UFO overlaps the camera frame, drains outside
+  var uimg = img(ufoImageName(t));
+  var uw = imgReady(uimg) ? uimg.naturalWidth : 20;
+  var uh = imgReady(uimg) ? uimg.naturalHeight : 7;
+  var inFrame = (u.x + uw * 0.8 > state.cam.x && u.x + uw * 0.2 < state.cam.x + VW &&
+                 u.y + uh * 0.8 > state.cam.y && u.y + uh * 0.2 < state.cam.y + H);
+  if(state.gameOverAt < 0){
+    if(inFrame){ state.battery = 3; state.drainAcc = 0; }
+    else {
+      state.drainAcc += dt;
+      while(state.drainAcc >= 0.5){
+        state.drainAcc -= 0.5;
+        state.battery = Math.max(0, state.battery - 1);
+        if(state.battery === 0){ state.gameOverAt = t + 1; break; }
+      }
+    }
+  } else if(t >= state.gameOverAt){
+    saveRecord();
+    toMenu();
+    return;
+  }
+
+  // scenery generation (original spawn points relative to generator at 44,-256)
+  var denom2 = spawnDenominator(t);
+  if(every("spawnTree", 0.5, dt) && rand(denom2) === 1){
+    state.scenery.push({ kind: "tree", name: TREE_VARIANTS[rand(TREE_VARIANTS.length)],
+      x: 44 - 2700, y: -256 + 700, vx: 3500, jx: 0, jy: 0 }); // +70/frame at 50fps
+  }
+  if(every("spawnBuilding", 0.45, dt) && rand(denom2) === 1){
+    state.scenery.push({ kind: "building", name: BUILDING_VARIANTS[rand(BUILDING_VARIANTS.length)],
+      x: 44 - 1400, y: -256 + 1600, vx: 2000, jx: 0, jy: 0 }); // +40/frame at 50fps
+  }
+  state.scenery = state.scenery.filter(function(s){
+    s.x += s.vx * dt;
+    return s.x <= 4500;
+  });
+
+  // birds: placer at x=-140, y random-walks, flock of 10 on roll
+  if(every("birdY", 10, dt)) state.birdPlacerY = rand(2000);
+  if(every("bird", 0.5, dt)){
+    state.birdPlacerY += (Math.random() - Math.random()) * 200;
+    if(rand(2) === 1 && state.birds.length < 120){
+      for(var i = 0; i < 10; i++){
+        state.birds.push({ dir: BIRD_DIRS[rand(BIRD_DIRS.length)],
+          x: -140 + (Math.random() - 0.5) * 160,
+          y: state.birdPlacerY + (Math.random() - 0.5) * 160,
+          vx: 150, phase: Math.random() * 6, jx: 0, jy: 0 }); // +3/frame at 50fps
+      }
+    }
+  }
+  state.birds = state.birds.filter(function(b){
+    b.x += b.vx * dt;
+    return b.x <= 4500;
+  });
+
+  // ambient sounds, original rolls
+  if(every("snd5", 5, dt)){
+    var r5 = rand(10);
+    if(r5 === 1) audio.ambientPlay("carpass02", 0.9);
+    else if(r5 === 2) audio.ambientPlay("carpass3", 0.9);
+    else if(r5 === 3) audio.ambientPlay("carpass4", 0.9);
+    else if(r5 === 4) audio.ambientPlay("carpass5", 0.9);
+  }
+  if(every("snd11", 11, dt)){
+    var r11 = rand(8);
+    if(r11 === 1) audio.ambientPlay("turn_2", 0.9);
+    else if(r11 === 2) audio.ambientPlay("turn_3", 0.9);
+    else if(r11 === 3) audio.ambientPlay("turn_4", 0.9);
+  }
+  if(every("snd22", 22, dt) && rand(3) === 1) audio.ambientPlay("police", 0.9);
+}
+
+/* ---- drawing ---- */
+function drawSlice(im, wx, wy, ww, wh){
+  // Draw only the visible slice of a world-sized layer.
+  if(!imgReady(im)) return;
+  var dx = wx - state.cam.x, dy = wy - state.cam.y;
+  var cx0 = Math.max(0, dx), cy0 = Math.max(0, dy);
+  var cx1 = Math.min(VW, dx + ww), cy1 = Math.min(H, dy + wh);
+  if(cx1 <= cx0 || cy1 <= cy0) return;
+  var sx = (cx0 - dx) / ww * im.naturalWidth;
+  var sy = (cy0 - dy) / wh * im.naturalHeight;
+  var sw = (cx1 - cx0) / ww * im.naturalWidth;
+  var sh = (cy1 - cy0) / wh * im.naturalHeight;
+  ctx.drawImage(im, sx, sy, sw, sh, cx0, cy0, cx1 - cx0, cy1 - cy0);
+}
+function drawSprite(name, x, y){
+  var im = img(name);
+  if(imgReady(im)) ctx.drawImage(im, x, y);
+}
+function drawWorldSprite(name, wx, wy){
+  var im = img(name);
+  if(!imgReady(im)) return;
+  var dx = wx - state.cam.x, dy = wy - state.cam.y;
+  if(dx + im.naturalWidth < 0 || dy + im.naturalHeight < 0 || dx > VW || dy > H) return;
+  ctx.drawImage(im, dx, dy);
+}
+
+function drawCameraOverlay(name){
+  // 330x250 viewfinder frame widened to VW by stretching only its middle:
+  // the left slice keeps the REC dot, the right slice keeps the right edge,
+  // and the horizontal border lines extend without deforming anything.
+  var im = img(name);
+  if(!imgReady(im)) return;
+  var edge = 80, iw = im.naturalWidth, ih = im.naturalHeight;
+  if(VW <= W){ ctx.drawImage(im, 0, 0); return; }
+  ctx.drawImage(im, 0, 0, edge, ih, 0, 0, edge, ih);
+  ctx.drawImage(im, edge, 0, iw - edge * 2, ih, edge, 0, VW - edge * 2, ih);
+  ctx.drawImage(im, iw - edge, 0, edge, ih, VW - edge, 0, edge, ih);
+}
+function drawNoise(name){
+  // 320x240 static tiled across the widened frame, never stretched.
+  var im = img(name);
+  if(!imgReady(im)) return;
+  for(var x = 0; x < VW; x += im.naturalWidth) ctx.drawImage(im, x, 0);
+}
+
+/* Menu layout for the widened landscape frame: the tape and overlays scale
+   up uniformly (never stretched) and the buttons spread toward the edges,
+   so the menu fills the width instead of sitting in a 320-wide island.
+   At VW = 320 this reduces to the original positions. */
+function menuScale(){ return Math.min(2.05, 1 + Math.max(0, VW - W) * 0.0056); }
+function menuButtonRect(b){
+  var spread = Math.max(1, (VW - 128) / 200);
+  var size = Math.min(48, 32 * menuScale());
+  var cx = VW / 2 + (b.x + 16 - 160) * spread;
+  var y = Math.min(b.y + Math.min(12, Math.max(0, (VW - W) / 12)), H - size - 2);
+  return { x: cx - size / 2, y: y, size: size };
+}
+function drawSpriteScaled(name, x, y, w, h){
+  var im = img(name);
+  if(imgReady(im)) ctx.drawImage(im, x, y, w, h);
+}
+function drawMenu(){
+  var k = menuScale(), ok = Math.min(k, 1.5);
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, VW, H);
+  // Tape centred, scaled up; its visible centre stays at y = 100.
+  drawSpriteScaled("tape", VW / 2 - 150 * k, 102 + (k - 1) * 18 - 107.5 * k, 300 * k, 225 * k);
+  if(state.screen === "ejected") return;
+  if(state.menuMode === "options")
+    drawSpriteScaled("switch", VW / 2 - 100 * ok, 114 - 16 * ok, 200 * ok, 32 * ok);
+  if(state.menuMode === "macro"){
+    drawSpriteScaled("about", VW / 2 - 100 * ok, 105 - 50 * ok, 200 * ok, 100 * ok);
+    drawSpriteScaled("bestrecord", VW / 2 - 130 * ok, 8, 200 * ok, 20 * ok);
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold " + Math.round(11 * ok) + "px monospace";
+    ctx.textBaseline = "top";
+    ctx.fillText(fmtTime(bestRecord), VW / 2 + 12 * ok, 8 + 2 * ok);
+  }
+  MENU_BUTTONS.forEach(function(b){
+    if(b.modes.indexOf(state.menuMode) < 0) return;
+    var r = menuButtonRect(b);
+    drawSpriteScaled(b.name, r.x, r.y, r.size, r.size);
+  });
+}
+
+function drawGame(){
+  var t = state.elapsed;
+  ctx.fillStyle = "#7d9db8";
+  ctx.fillRect(0, 0, VW, H);
+
+  // layer 0: sky
+  drawSlice(img("sky"), state.skyOff.x, state.skyOff.y, 4500, 3000);
+
+  // layer 1: scenery, birds, ufo, noise
+  state.scenery.forEach(function(s){
+    if(s.kind === "building") drawSlice(img(s.name), s.x + s.jx, s.y + s.jy, 1349, 1491);
+  });
+  state.scenery.forEach(function(s){
+    if(s.kind === "tree") drawSlice(img(s.name), s.x + s.jx, s.y + s.jy, 2640, 3000);
+  });
+  state.birds.forEach(function(b){
+    var frame = Math.floor(state.time * 10 + b.phase) % 6;
+    drawWorldSprite("bird_" + b.dir + "_" + frame, b.x + b.jx, b.y + b.jy);
+  });
+  drawWorldSprite(ufoImageName(t), state.ufo.x, state.ufo.y);
+  var noiseFrame = Math.floor(state.time * 12) % 5;
+  // Original sets noise semi-transparency coefficient 118/128 every frame.
+  ctx.save();
+  ctx.globalAlpha = 1 - 118 / 128;
+  drawNoise("noise" + noiseFrame);
+  ctx.restore();
+
+  // layer 2: sun, sun bright, car, camera overlay, battery
+  var sunX = state.skyOff.x + 2505, sunY = state.skyOff.y + 435;
+  drawWorldSprite("sun", sunX, sunY);
+  // sun-bright streak: x = sun.x + 230, y = camera.y - 25, alpha by distance
+  var streakScreenX = sunX + 230 - state.cam.x;
+  if(streakScreenX > -60 && streakScreenX < VW + 60){
+    var dist = Math.hypot(sunX + 246 - (state.cam.x + VW / 2), sunY + 246 - (state.cam.y + 120));
+    var alpha = clamp(1 - dist / 1400, 0, 1) * 0.5;
+    if(alpha > 0.01){
+      var sb = img("sunbright_" + (Math.floor(state.time * 20) % 20));
+      if(imgReady(sb)){
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(sb, streakScreenX, -25);
+        ctx.restore();
+      }
+    }
+  }
+  drawSlice(img("car"), state.carOff.x, state.carOff.y, 4600, 3100);
+  // camera viewfinder overlay, red REC dot blinking
+  var recOn = Math.floor(state.time / 0.5) % 2 === 0;
+  drawCameraOverlay(recOn ? "camera0" : "camera1");
+  // battery anchored to the top-right corner (was camera+(255,15) at 320 wide)
+  var battName = state.battery >= 3 ? "battery_full" :
+                 state.battery === 2 ? "battery_mid" :
+                 state.battery === 1 ? "battery_low" : "battery_empty";
+  if(state.battery <= 1 && Math.floor(state.time / 0.25) % 2 === 1) battName = "battery_empty";
+  drawSprite(battName, VW - 65, 15);
+  // elapsed time as a camcorder counter: bottom-right corner, inside the frame
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 13px monospace";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(fmtTime(t), VW - 28, 214);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+}
+
+function draw(){
+  var s = view.scale * view.dpr;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if(view.rotated){
+    // Logical frame rotated 90 degrees clockwise inside a portrait window:
+    // logical +x runs down the screen, logical +y runs to the left.
+    ctx.setTransform(0, s, -s, 0,
+                     (view.offX + H * view.scale) * view.dpr,
+                     view.offY * view.dpr);
+  } else {
+    ctx.setTransform(s, 0, 0, s, view.offX * view.dpr, view.offY * view.dpr);
+  }
+  if(state.screen === "game") drawGame();
+  else drawMenu();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+/* ---- main loop ---- */
+var lastTs = 0;
+function frame(ts){
+  var dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0.016;
+  lastTs = ts;
+  state.time += dt;
+  if(state.screen === "game") updateGame(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+function fit(){
+  var winW = window.innerWidth || W, winH = window.innerHeight || H;
+  var rotated = winH > winW;
+  // Landscape aspect of the screen, whichever way the window itself lies.
+  var aspect = rotated ? winH / winW : winW / winH;
+  var oldVW = VW;
+  VW = Math.max(W, Math.round(H * aspect));
+  view.winW = winW; view.winH = winH; view.rotated = rotated;
+  view.dpr = Math.min(window.devicePixelRatio || 1, 2);
+  view.scale = rotated ? Math.min(winH / VW, winW / H)
+                       : Math.min(winW / VW, winH / H);
+  view.offX = (winW - (rotated ? H : VW) * view.scale) / 2;
+  view.offY = (winH - (rotated ? VW : H) * view.scale) / 2;
+  canvas.width = Math.round(winW * view.dpr);
+  canvas.height = Math.round(winH * view.dpr);
+  canvas.style.width = winW + "px";
+  canvas.style.height = winH + "px";
+  if(VW !== oldVW){
+    // Keep the same world point centred when the field of view changes.
+    var shift = (oldVW - VW) / 2;
+    state.cam.x = clampCamX(state.cam.x + shift);
+    state.camTarget.x = clampCamX(state.camTarget.x + shift);
+    state.baseCam.x = clampCamX(state.baseCam.x + shift);
+  }
+}
+if(window.addEventListener){
+  window.addEventListener("resize", fit);
+  window.addEventListener("orientationchange", function(){ setTimeout(fit, 50); });
+  if(window.visualViewport) window.visualViewport.addEventListener("resize", fit);
+}
+fit();
+requestAnimationFrame(frame);
+
+/* Test hooks (harmless in production) */
+window.__UFO__ = {
+  state: state, gyro: gyro, audio: audio, view: view,
+  startGame: startGame, toMenu: toMenu, menuTap: menuTap,
+  onOrientation: onOrientation, aimFromOrientation: aimFromOrientation,
+  updateGame: updateGame, draw: draw, fit: fit, toDesign: toDesign,
+  menuButtonRect: menuButtonRect, buttons: MENU_BUTTONS,
+  getVW: function(){ return VW; },
+  getBest: function(){ return bestRecord; }
+};
+</script>
+</body>
+</html>
