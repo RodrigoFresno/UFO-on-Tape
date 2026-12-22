@@ -59,7 +59,7 @@
    (v7): DOM-button permission, deviceorientation primary,
    devicemotion fallback, landscape fullscreen, portrait rotated,
    drag fallback. */
-var VERSION = "v15 iOS";
+var VERSION = "v16 iOS";
 var W = 480, H = 320;            // iPhone-era logical frame (3:2 landscape)
 var VW = 480;                    // visible logical width in game (widens)
 var CAM_MIN_X = 2, CAM_MIN_Y = 0, CAM_MAX_Y = 2680;
@@ -453,17 +453,23 @@ var audio = {
     }catch(e){ return false; }
   }
 };
-/* v15 music arbiter: exactly one loop per screen, decided in
-   one place and re-asserted every frame (see frame()), so no
-   path — PLAY, losing, replay, back to menu, settings/scores,
-   buffers finishing decoding mid-transition — can leave the
-   menu music playing over the game or the final screen.
-   Menu music (UFO_2) belongs to the menu screens only; the
-   game has its car loop; intro/loading/flash/game-over are
-   silent as far as loops go (tape/CRT one-shots still play). */
+/* v15 music arbiter, corrected in v16 per Rodrigo: exactly
+   one loop per screen, decided in one place and re-asserted
+   every frame (see frame()), so no path — PLAY, losing,
+   replay, back to menu, settings/scores, buffers finishing
+   decoding mid-transition — can leave two tracks playing at
+   once. The menu music (UFO_2) is the music of the BEGINNING
+   and of the END: it plays on the menu screens and comes
+   back on the final paper screen (gameover — Try Again /
+   back to menu) the moment that screen appears. It never
+   plays during gameplay, nor over the tape glitch / CRT
+   power-off (flash stays loop-silent, one-shots only); the
+   game has its car loop, and Try Again goes through loading
+   (silent), which stops the music before the car returns. */
 function desiredLoop(){
   var sc = state.screen;
-  if(sc==="menu"||sc==="scores"||sc==="settings"||sc==="credits")
+  if(sc==="menu"||sc==="scores"||sc==="settings"||sc==="credits"||
+     sc==="gameover")
     return { name:"UFO_2", gain:0.9 };
   if(sc==="game") return { name:"car", gain:0.45 };
   return null;
@@ -2748,7 +2754,7 @@ function frame(ts){
   } else if(state.screen==="gameover" && state.paperT<1){
     state.paperT=Math.min(1,state.paperT+dt/0.28);
   }
-  syncLoops();   /* v15: one track per screen, every frame */
+  syncLoops();   /* v15/v16: one track per screen, every frame */
   draw();
   requestAnimationFrame(frame);
 }
