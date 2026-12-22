@@ -42,6 +42,7 @@
 var IMG=Object.assign({},window.__IMG0,window.__IMG1,window.__IMG2,window.__IMG3,window.__IMG4,window.__IMG5,window.__IMG6);
 var SND=Object.assign({},window.__SND0,window.__SND1,window.__SND2,window.__SND3,window.__SND4,window.__SND5,window.__SND6,window.__SND7);
 
+var VERSION = "v6 giro";
 var W = 320, H = 240;   // original logical frame; VW widens it for landscape
 var VW = 320;           // visible logical width (>= W), height stays H
 var CAM_MIN_X = 2, CAM_MAX_X = 3758, CAM_MIN_Y = 0, CAM_MAX_Y = 2484;
@@ -192,7 +193,20 @@ var state = {
 };
 var gyro = { active: false, calibrated: false, pendingCalibrate: false,
              calMatrix: null, calAngle: 90, right: [0, -1, 0], up: [1, 0, 0],
-             smoothYaw: 0, smoothPitch: 0, lastTs: 0, last: null };
+             smoothYaw: 0, smoothPitch: 0, lastTs: 0, last: null,
+             // Visible debug state: permission results + sensor traffic.
+             permissionOrientation: "unknown", permissionMotion: "unknown",
+             permissionOrientationError: "", permissionMotionError: "",
+             orientationEvents: 0, motionEvents: 0,
+             rawOrientationEvents: 0, rawMotionEvents: 0,
+             lastOrientationAt: 0, lastMotionAt: 0,
+             playStartedAt: 0, permissionRequestedAt: 0, requestCount: 0,
+             source: null, warningKind: null,
+             motionCalibrated: false, motionYaw: 0, motionPitch: 0,
+             motionLastTs: 0, motionAngle: 90 };
+function nowMs(){
+  return (window.performance && performance.now) ? performance.now() : Date.now();
+}
 var PX_PER_DEG_X = 3756 / 80;   // full world width across ~80 degrees of yaw
 var PX_PER_DEG_Y = 2484 / 70;   // full world height across ~70 degrees of pitch
 
@@ -318,13 +332,25 @@ function calibrateGyro(aim, angle){
   gyro.calibrated = true; gyro.pendingCalibrate = false; gyro.active = true;
 }
 function onOrientation(e, angleOverride){
+  gyro.rawOrientationEvents++;
   var aim = aimFromOrientation(e);
-  if(!aim) return;
+  if(!aim) return;  // null alpha/beta/gamma: an event, but no usable sensor
+  gyro.orientationEvents++;
+  gyro.lastOrientationAt = nowMs();
+  var wasMotion = (gyro.source === "motion");
+  gyro.source = "orientation";
   gyro.last = aim;
   if(state.screen !== "game") return;
   var angle = (typeof angleOverride === "number") ? angleOverride
                                                   : effectiveScreenAngle();
   if(gyro.pendingCalibrate || !gyro.calibrated){
+    if(wasMotion && gyro.motionEvents > 0){
+      // Motion got there first and already moved the camera: calibrate
+      // orientation here, on top of the current view, instead of
+      // snapping back to the start position.
+      state.baseCam.x = state.camTarget.x;
+      state.baseCam.y = state.camTarget.y;
+    }
     calibrateGyro(aim, angle);
   } else if(angle !== gyro.calAngle){
     // The screen flipped to the other landscape side (or rotated into /
@@ -356,8 +382,103 @@ function onOrientation(e, angleOverride){
   state.camTarget.x = clampCamX(state.baseCam.x + gyro.smoothYaw * PX_PER_DEG_X);
   state.camTarget.y = clamp(state.baseCam.y - gyro.smoothPitch * PX_PER_DEG_Y,
                             CAM_MIN_Y, CAM_MAX_Y);
+  // Keep the motion fallback synced to the orientation-driven view, so
+  // if orientation stops arriving, motion takes over from here.
+  gyro.motionYaw = gyro.smoothYaw;
+  gyro.motionPitch = gyro.smoothPitch;
+  gyro.motionAngle = angle;
+  gyro.motionCalibrated = true;
 }
 if(window.addEventListener) window.addEventListener("deviceorientation", onOrientation, false);
+
+/* ---- devicemotion fallback ----
+   Some contexts deliver only one of the two sensors, so rotationRate is
+   integrated as a reserve whenever deviceorientation is not arriving.
+   rotationRate is the angular velocity in device coords: beta around x,
+   gamma around y, alpha around z (deg/s). Expressed against the screen
+   axes: pitch-up is rotation about the screen-right axis, yaw-right is
+   the opposite of rotation about the screen-up axis. screenAxes() gives
+   those axes for every hold (landscape angle 90/270, portrait window
+   drawn rotated = angle 90, portrait native = 0/180), so the senses
+   stay right everywhere: turn right, camera right; aim up, camera up. */
+function onMotion(e){
+  gyro.rawMotionEvents++;
+  var rr = e && e.rotationRate;
+  if(!rr || typeof rr.alpha !== "number" || typeof rr.beta !== "number" ||
+     typeof rr.gamma !== "number") return;
+  gyro.motionEvents++;
+  var now = nowMs();
+  gyro.lastMotionAt = now;
+  if(state.screen !== "game"){ gyro.motionLastTs = 0; return; }
+  var angle = effectiveScreenAngle();
+  if(gyro.orientationEvents > 0 && gyro.lastOrientationAt &&
+     now - gyro.lastOrientationAt < 700){
+    // Orientation is alive and primary; just keep the fallback synced.
+    gyro.motionYaw = gyro.smoothYaw;
+    gyro.motionPitch = gyro.smoothPitch;
+    gyro.motionAngle = angle;
+    gyro.motionLastTs = now;
+    gyro.motionCalibrated = true;
+    return;
+  }
+  if(gyro.pendingCalibrate && !gyro.calibrated && !gyro.motionCalibrated){
+    // Motion is the first sensor to arrive: start from the current view.
+    gyro.motionYaw = 0; gyro.motionPitch = 0;
+    gyro.smoothYaw = 0; gyro.smoothPitch = 0;
+    gyro.motionAngle = angle; gyro.motionLastTs = now;
+    gyro.motionCalibrated = true; gyro.pendingCalibrate = false;
+    gyro.active = true; gyro.source = "motion";
+    return;
+  }
+  if(!gyro.motionCalibrated ||
+     (gyro.source === "orientation" && now - gyro.motionLastTs > 700)){
+    // Taking over from orientation (or first motion event): sync to the
+    // current view instead of jumping to a stale integrated position.
+    gyro.motionYaw = gyro.smoothYaw;
+    gyro.motionPitch = gyro.smoothPitch;
+    gyro.motionAngle = angle; gyro.motionLastTs = now;
+    gyro.motionCalibrated = true;
+    gyro.active = true; gyro.source = "motion";
+    return;
+  }
+  if(angle !== gyro.motionAngle){
+    // Phone flipped to the other landscape side: keep the camera where
+    // it is, remap the rates from the next event on.
+    gyro.motionAngle = angle;
+    gyro.motionLastTs = now;
+    return;
+  }
+  var dt = (e && typeof e.interval === "number" && e.interval > 0)
+             ? e.interval / 1000
+             : (gyro.motionLastTs ? (now - gyro.motionLastTs) / 1000 : 0);
+  gyro.motionLastTs = now;
+  dt = clamp(dt, 0, 0.1);
+  if(dt <= 0) return;
+  var axes = screenAxes(angle);
+  var omega = [rr.beta, rr.gamma, rr.alpha];  // x, y, z in device coords
+  var yawRate = -(omega[0] * axes.up[0] + omega[1] * axes.up[1] +
+                  omega[2] * axes.up[2]);
+  var pitchRate = (omega[0] * axes.right[0] + omega[1] * axes.right[1] +
+                   omega[2] * axes.right[2]);
+  function deadzone(v){ return Math.abs(v) < 0.35 ? 0 : v - (v > 0 ? 0.35 : -0.35); }
+  gyro.motionYaw += deadzone(yawRate) * dt;
+  gyro.motionPitch += deadzone(pitchRate) * dt;
+  // Clamp the integrated angles to the reachable camera range, so
+  // turning past the world edge does not build up lag on the way back.
+  gyro.motionYaw = clamp(gyro.motionYaw,
+    (CAM_MIN_X - state.baseCam.x) / PX_PER_DEG_X,
+    (camMaxX() - state.baseCam.x) / PX_PER_DEG_X);
+  gyro.motionPitch = clamp(gyro.motionPitch,
+    (state.baseCam.y - CAM_MAX_Y) / PX_PER_DEG_Y,
+    (state.baseCam.y - CAM_MIN_Y) / PX_PER_DEG_Y);
+  gyro.smoothYaw = gyro.motionYaw;
+  gyro.smoothPitch = gyro.motionPitch;
+  gyro.active = true; gyro.source = "motion";
+  state.camTarget.x = clampCamX(state.baseCam.x + gyro.smoothYaw * PX_PER_DEG_X);
+  state.camTarget.y = clamp(state.baseCam.y - gyro.smoothPitch * PX_PER_DEG_Y,
+                            CAM_MIN_Y, CAM_MAX_Y);
+}
+if(window.addEventListener) window.addEventListener("devicemotion", onMotion, false);
 
 /* Best-effort native landscape fullscreen. Inside the host app this may be
    refused; the rotated rendering above is the fallback that always works. */
@@ -383,25 +504,125 @@ function enterLandscapeFullscreen(){
   } catch(err){}
 }
 
-function requestGyroAndStart(){
-  // Calibrate on the play tap, in the position the phone is held right now.
-  // If orientation events are already flowing, gyro.last is that position.
-  // If permission still has to be granted, the first event after the grant
-  // calibrates instead (pendingCalibrate). The permission promise itself
-  // must never recalibrate: it can resolve after the player has already
-  // started turning, which would snap the camera back to the centre.
-  gyro.calibrated = false; gyro.pendingCalibrate = true; gyro.active = false;
-  if(gyro.last) calibrateGyro(gyro.last, effectiveScreenAngle());
-  var DOE = window.DeviceOrientationEvent;
-  if(DOE && typeof DOE.requestPermission === "function"){
-    DOE.requestPermission().catch(function(){ /* drag fallback stays available */ });
+/* Ask BOTH sensors for permission, synchronously, inside the tap
+   gesture. On iOS the user-activation window is fragile: doing audio,
+   fullscreen or any await first can make requestPermission() reject
+   without ever showing the prompt, and a permission denied once (or
+   "Motion & Orientation Access" off in Settings > Safari) resolves
+   "denied" instantly with no prompt at all. Every outcome is recorded
+   in gyro.permission* and shown on screen -- never a silent failure. */
+function requestSensorPermissions(){
+  gyro.requestCount++;
+  gyro.permissionRequestedAt = nowMs();
+  function req(Ctor, key){
+    if(!Ctor){ gyro[key] = "unsupported"; gyro[key + "Error"] = ""; return null; }
+    if(typeof Ctor.requestPermission !== "function"){
+      gyro[key] = "not-required"; gyro[key + "Error"] = ""; return null;
+    }
+    gyro[key] = "requesting"; gyro[key + "Error"] = "";
+    var p;
+    try { p = Ctor.requestPermission(); }
+    catch(err){
+      gyro[key] = "error";
+      gyro[key + "Error"] = String((err && err.name) || err || "error");
+      return null;
+    }
+    if(p && typeof p.then === "function"){
+      p.then(function(res){
+        gyro[key] = (res === "granted" || res === "denied") ? res
+                                                           : String(res || "unknown");
+      }, function(err){
+        gyro[key] = "error";
+        gyro[key + "Error"] = String((err && err.name) || err || "error");
+      });
+    } else {
+      gyro[key] = "unknown";
+    }
+    return p;
   }
+  var pOrientation = req(window.DeviceOrientationEvent, "permissionOrientation");
+  var pMotion = req(window.DeviceMotionEvent, "permissionMotion");
+  return { orientation: pOrientation, motion: pMotion };
+}
+function gyroStatusText(){
+  return "ori: " + gyro.permissionOrientation +
+         " | mot: " + gyro.permissionMotion;
+}
+/* The on-screen warning: shown when permission is blocked outright, or
+   when 1.5 s after the play tap no usable sensor event has arrived.
+   Tapping it repeats the permission requests inside that tap gesture. */
+function gyroWarning(nowOverride){
+  if(state.screen !== "game"){ gyro.warningKind = null; return null; }
+  if(gyro.orientationEvents + gyro.motionEvents > 0){
+    gyro.warningKind = null; return null;
+  }
+  var now = (typeof nowOverride === "number") ? nowOverride : nowMs();
+  var ori = gyro.permissionOrientation, mot = gyro.permissionMotion;
+  var denied = (ori === "denied" || mot === "denied");
+  function blocked(v){ return v === "denied" || v === "error" || v === "unsupported"; }
+  function settingsWarning(){
+    gyro.warningKind = denied ? "denied" : "error";
+    return { kind: gyro.warningKind,
+             title: denied ? "GIROSCÓPIO NEGADO" : "GIROSCÓPIO BLOQUEADO",
+             lines: ["Ajustes > Safari > Movimento e Orientação",
+                     "ative, recarregue a página e aceite",
+                     gyroStatusText()] };
+  }
+  if(blocked(ori) && blocked(mot)) return settingsWarning();
+  var elapsed = gyro.playStartedAt ? now - gyro.playStartedAt : 0;
+  if(elapsed >= 1500){
+    if(denied || ori === "error" || mot === "error") return settingsWarning();
+    gyro.warningKind = "no-sensor";
+    return { kind: "no-sensor", title: "GIROSCÓPIO BLOQUEADO",
+             lines: ["toque aqui para ativar", gyroStatusText()] };
+  }
+  gyro.warningKind = null;
+  return null;
+}
+function gyroWarningRect(){
+  var w = Math.min(VW - 20, 460);
+  return { x: (VW - w) / 2, y: 34, w: w, h: 62 };
+}
+function retryGyroPermission(opts){
+  if(!opts || !opts.sensorPermissionRequested) requestSensorPermissions();
+  // Fresh 1.5 s deadline from this tap; calibrate on the first event,
+  // on top of wherever the camera is now.
+  gyro.playStartedAt = nowMs();
+  gyro.orientationEvents = 0; gyro.motionEvents = 0;
+  gyro.pendingCalibrate = true; gyro.calibrated = false;
+  gyro.motionCalibrated = false; gyro.active = false; gyro.source = null;
+  gyro.motionYaw = 0; gyro.motionPitch = 0;
+  gyro.smoothYaw = 0; gyro.smoothPitch = 0; gyro.motionLastTs = 0;
+  state.baseCam.x = state.camTarget.x;
+  state.baseCam.y = state.camTarget.y;
+}
+
+function requestGyroAndStart(opts){
+  // Permissions first, synchronously in the gesture (the pointerdown
+  // handler already asked before audio/fullscreen; only ask here when
+  // called directly). Then calibrate on the play tap, in the position
+  // the phone is held right now: if orientation events are already
+  // flowing, gyro.last is that position; if permission still has to be
+  // granted, the first event after the grant calibrates instead
+  // (pendingCalibrate). The permission promise itself must never
+  // recalibrate: it can resolve after the player has already started
+  // turning, which would snap the camera back to the centre.
+  if(!opts || !opts.sensorPermissionRequested) requestSensorPermissions();
+  gyro.calibrated = false; gyro.pendingCalibrate = true; gyro.active = false;
+  gyro.source = null; gyro.motionCalibrated = false;
+  gyro.motionYaw = 0; gyro.motionPitch = 0; gyro.motionLastTs = 0;
+  gyro.orientationEvents = 0; gyro.motionEvents = 0;
+  gyro.playStartedAt = nowMs();
+  if(gyro.last && gyro.lastOrientationAt &&
+     nowMs() - gyro.lastOrientationAt < 2000)
+    calibrateGyro(gyro.last, effectiveScreenAngle());
   enterLandscapeFullscreen();
   startGame();
 }
 
 /* ---- input: single tap / drag, no synthetic clicks ---- */
-var pointer = { down: false, x: 0, y: 0, startX: 0, startY: 0, moved: 0 };
+var pointer = { down: false, x: 0, y: 0, startX: 0, startY: 0, moved: 0,
+                warningTap: false };
 function toDesign(e){
   // Inverse of the draw transform, including the 90-degree rotation used
   // when the window is portrait. Returns logical frame coordinates
@@ -414,7 +635,13 @@ function toDesign(e){
   return { x: (e.clientX - view.offX) / view.scale,
            y: (e.clientY - view.offY) / view.scale };
 }
-function menuTap(p){
+function isPlayTap(p){
+  if(state.screen !== "menu" || state.menuMode !== "normal") return false;
+  var r = menuButtonRect(MENU_BUTTONS[0]);  // play
+  return p.x >= r.x - 6 && p.x <= r.x + r.size + 6 &&
+         p.y >= r.y - 6 && p.y <= r.y + r.size + 6;
+}
+function menuTap(p, opts){
   for(var i = 0; i < MENU_BUTTONS.length; i++){
     var b = MENU_BUTTONS[i];
     if(b.modes.indexOf(state.menuMode) < 0) continue;
@@ -422,7 +649,7 @@ function menuTap(p){
     // generous hit area around the drawn button
     if(p.x >= r.x - 6 && p.x <= r.x + r.size + 6 &&
        p.y >= r.y - 6 && p.y <= r.y + r.size + 6){
-      if(b.name === "play"){ requestGyroAndStart(); }
+      if(b.name === "play"){ requestGyroAndStart(opts); }
       else if(b.name === "options"){
         state.menuMode = (state.menuMode === "options") ? "normal" : "options";
       } else if(b.name === "macro"){
@@ -442,15 +669,27 @@ function menuTap(p){
 }
 canvas.addEventListener("pointerdown", function(e){
   e.preventDefault();
-  audio.init();
   var p = toDesign(e);
+  var playTap = isPlayTap(p);
+  var warning = (state.screen === "game") ? gyroWarning() : null;
+  var wr = warning ? gyroWarningRect() : null;
+  var warningTap = !!(warning && p.x >= wr.x && p.x <= wr.x + wr.w &&
+                      p.y >= wr.y && p.y <= wr.y + wr.h);
+  // FIRST side effect of the gesture, before audio, fullscreen or any
+  // promise: ask both sensors for permission, synchronously. On iOS
+  // the activation window is lost easily, and a request made after
+  // other work can reject without ever showing the prompt.
+  if(playTap || warningTap) requestSensorPermissions();
+  audio.init();
   pointer.down = true; pointer.x = p.x; pointer.y = p.y;
   pointer.startX = p.x; pointer.startY = p.y; pointer.moved = 0;
-  if(state.screen === "menu") menuTap(p);
+  pointer.warningTap = warningTap;
+  if(warningTap){ retryGyroPermission({ sensorPermissionRequested: true }); return; }
+  if(state.screen === "menu") menuTap(p, { sensorPermissionRequested: playTap });
   else if(state.screen === "ejected"){ toMenu(); }
 });
 canvas.addEventListener("pointermove", function(e){
-  if(!pointer.down || state.screen !== "game") return;
+  if(!pointer.down || pointer.warningTap || state.screen !== "game") return;
   e.preventDefault();
   var p = toDesign(e);
   var dx = p.x - pointer.x, dy = p.y - pointer.y;
@@ -471,6 +710,7 @@ canvas.addEventListener("pointermove", function(e){
 function pointerEnd(e){
   if(!pointer.down) return;
   pointer.down = false;
+  if(pointer.warningTap){ pointer.warningTap = false; return; }
   if(state.screen === "game" && pointer.moved <= 2){
     var p = toDesign(e);
     // Tap on the time counter (bottom-right) = Escape, back to menu.
@@ -481,7 +721,9 @@ function pointerEnd(e){
   }
 }
 canvas.addEventListener("pointerup", pointerEnd);
-canvas.addEventListener("pointercancel", function(){ pointer.down = false; });
+canvas.addEventListener("pointercancel", function(){
+  pointer.down = false; pointer.warningTap = false;
+});
 if(window.addEventListener) window.addEventListener("keydown", function(e){
   if(e.key === "Escape" && state.screen === "game"){ saveRecord(); toMenu(); }
 });
@@ -708,6 +950,18 @@ function drawMenu(){
   ctx.fillRect(0, 0, W, H);
   // Tape at its original size and place (300x225, centre near y = 107).
   drawSpriteScaled("tape", 10, -5.5, 300, 225);
+  // Discreet build marker (plus permission state once asked), so a
+  // stale cached copy is obvious at a glance.
+  ctx.fillStyle = "rgba(255,255,255,0.75)";
+  ctx.font = "9px monospace";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "bottom";
+  var marker = VERSION;
+  if(gyro.permissionOrientation !== "unknown" ||
+     gyro.permissionMotion !== "unknown")
+    marker += " | " + gyroStatusText();
+  ctx.fillText(marker, 6, 237);
+  ctx.textBaseline = "top";
   if(state.screen === "ejected") return;
   if(state.menuMode === "options")
     drawSpriteScaled("switch", 60, 98, 200, 32);
@@ -790,6 +1044,28 @@ function drawGame(){
   ctx.fillText(fmtTime(t), VW - 28, 214);
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
+  // Gyroscope blocked/denied warning: never a silent failure. Tapping
+  // the banner repeats the permission requests inside that gesture.
+  var warning = gyroWarning();
+  if(warning){
+    var r = gyroWarningRect();
+    ctx.fillStyle = "rgba(0,0,0,0.78)";
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.strokeStyle = "#ffcc00";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(r.x + 0.75, r.y + 0.75, r.w - 1.5, r.h - 1.5);
+    ctx.fillStyle = "#ffcc00";
+    ctx.font = "bold 13px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillText(warning.title, VW / 2, r.y + 6);
+    ctx.fillStyle = "#fff";
+    ctx.font = "10px monospace";
+    warning.lines.forEach(function(line, i){
+      ctx.fillText(line, VW / 2, r.y + 24 + i * 12);
+    });
+    ctx.textAlign = "left";
+  }
 }
 
 function draw(){
@@ -856,7 +1132,12 @@ requestAnimationFrame(frame);
 window.__UFO__ = {
   state: state, gyro: gyro, audio: audio, view: view,
   startGame: startGame, toMenu: toMenu, menuTap: menuTap,
-  onOrientation: onOrientation, aimFromOrientation: aimFromOrientation,
+  onOrientation: onOrientation, onMotion: onMotion,
+  requestSensorPermissions: requestSensorPermissions,
+  retryGyroPermission: retryGyroPermission,
+  gyroWarning: gyroWarning, gyroWarningRect: gyroWarningRect,
+  isPlayTap: isPlayTap, version: VERSION,
+  aimFromOrientation: aimFromOrientation,
   yawPitchFromAim: yawPitchFromAim, calibrateGyro: calibrateGyro,
   effectiveScreenAngle: effectiveScreenAngle, computeLayout: computeLayout,
   requestGyroAndStart: requestGyroAndStart,
