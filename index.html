@@ -7,8 +7,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>UFO on Tape</title>
-<link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="icon.svg">
+<link rel="icon" href="icon.png" type="image/png">
+<link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
 <meta name="apple-mobile-web-app-title" content="UFO on Tape">
 
 <style>
@@ -51,9 +51,27 @@ var ctx = canvas.getContext("2d");
    itself is portrait (the host app may not rotate), the landscape frame is
    drawn rotated 90 degrees clockwise, so turning the phone sideways makes
    it upright and full-screen. If the window is already landscape, it is
-   drawn normally. Either way the field of view widens past 320 instead of
-   stretching the picture. */
-var view = { winW: 0, winH: 0, rotated: false, scale: 1, offX: 0, offY: 0, dpr: 1 };
+   drawn normally. In the game the field of view widens past 320 instead of
+   stretching the picture. The menu is different: the whole original
+   320x240 frame is fitted (contain) inside the screen, centred, with black
+   at the sides when the screen is wider -- the tape and buttons are never
+   scaled up past the frame or cropped. */
+var view = { winW: 0, winH: 0, rotated: false, scale: 1, offX: 0, offY: 0, dpr: 1,
+             logicalW: 320 };
+/* Scale/offset for the current screen. Game: logical width VW (widened,
+   fills the landscape screen). Menu/ejected: logical width 320, contain. */
+function computeLayout(){
+  var winW = view.winW || window.innerWidth || W;
+  var winH = view.winH || window.innerHeight || H;
+  view.rotated = winH > winW;
+  var lw = (state.screen === "game") ? VW : W;
+  view.logicalW = lw;
+  view.scale = view.rotated ? Math.min(winH / lw, winW / H)
+                            : Math.min(winW / lw, winH / H);
+  view.offX = (winW - (view.rotated ? H : lw) * view.scale) / 2;
+  view.offY = (winH - (view.rotated ? lw : H) * view.scale) / 2;
+  return view;
+}
 function camMaxX(){ return Math.max(CAM_MIN_X, Math.min(CAM_MAX_X, 4500 - VW)); }
 function clampCamX(v){ return clamp(v, CAM_MIN_X, camMaxX()); }
 function startCamX(){ return clampCamX(2160 - VW / 2); }  // original view centre
@@ -173,9 +191,10 @@ var state = {
   timers: {}
 };
 var gyro = { active: false, calibrated: false, pendingCalibrate: false,
-             heading0: 0, pitch0: 0, last: null };
+             calMatrix: null, calAngle: 90, right: [0, -1, 0], up: [1, 0, 0],
+             smoothYaw: 0, smoothPitch: 0, lastTs: 0, last: null };
 var PX_PER_DEG_X = 3756 / 80;   // full world width across ~80 degrees of yaw
-var PX_PER_DEG_Y = 2484 / 60;   // full world height across ~60 degrees of pitch
+var PX_PER_DEG_Y = 2484 / 70;   // full world height across ~70 degrees of pitch
 
 var MENU_BUTTONS = [
   { name: "play",       x: 47,  y: 184, modes: ["normal"] },
@@ -219,44 +238,123 @@ function saveRecord(){
 }
 
 /* ---- gyroscope ----
-   The camera follows where the phone is aimed: the forward vector through
-   the screen, derived from alpha/beta/gamma. Heading/pitch of that vector
-   mean the same thing however the phone is held, so the axes stay correct
-   both when the window is native landscape and when the frame is drawn
-   rotated inside a portrait window. Turning right moves the camera right;
-   aiming up moves it up. Calibration happens on the play tap. */
+   The camera follows where the phone is aimed, measured relative to the
+   aim at the play tap. alpha/beta/gamma build the W3C device->earth
+   rotation matrix; the aim direction is the opposite of the device z axis
+   (out of the screen). That aim is then expressed in the calibration
+   frame and split into yaw/pitch along the *screen's* right/up axes,
+   which depend on the screen orientation angle: held landscape the
+   screen's right/up are the device -y/+x axes (angle 90, top of the phone
+   to the left) or +y/-x (angle 270, top to the right); in a portrait
+   window the frame is drawn rotated, which is the angle-90 case. This
+   keeps the senses right in every hold -- turn right, camera right; aim
+   up, camera up -- without the heading/pitch coupling and compass drift
+   of reading earth heading directly, and without beta/gamma swapping
+   roles when the phone is lying sideways (there beta sits near 0 and
+   gamma near +/-90, so naive beta=pitch / gamma=yaw readings break). */
+function effectiveScreenAngle(){
+  // The angle the drawn frame is rotated by, in screen.orientation terms.
+  if(view.rotated) return 90;  // portrait window, frame drawn rotated 90 CW
+  var a = null;
+  try {
+    if(window.screen && screen.orientation &&
+       typeof screen.orientation.angle === "number")
+      a = screen.orientation.angle;
+  } catch(err){}
+  if(a === null && typeof window.orientation === "number")
+    a = window.orientation;  // iOS: 90 / -90 / 0 / 180
+  if(a === null) return (view.winW >= view.winH) ? 90 : 0;
+  a = ((Math.round(a / 90) * 90) % 360 + 360) % 360;
+  return a;
+}
+function screenAxes(angle){
+  // Screen right/up directions in device coords (x = portrait right,
+  // y = toward the top of the phone, z = out of the screen).
+  if(angle === 90)  return { right: [0, -1, 0], up: [1, 0, 0] };
+  if(angle === 180) return { right: [-1, 0, 0], up: [0, -1, 0] };
+  if(angle === 270) return { right: [0, 1, 0], up: [-1, 0, 0] };
+  return { right: [1, 0, 0], up: [0, 1, 0] };
+}
 function aimFromOrientation(e){
   if(!e || e.alpha === null || e.alpha === undefined ||
      e.beta === null || e.beta === undefined ||
      e.gamma === null || e.gamma === undefined) return null;
   var a = e.alpha * Math.PI / 180, b = e.beta * Math.PI / 180,
       g = e.gamma * Math.PI / 180;
-  // Device z axis (out of the screen) in earth coords, W3C rotation matrix;
-  // the aim direction is its opposite.
-  var zx = Math.cos(a) * Math.sin(g) + Math.sin(a) * Math.sin(b) * Math.cos(g);
-  var zy = Math.sin(a) * Math.sin(g) - Math.cos(a) * Math.sin(b) * Math.cos(g);
-  var zz = Math.cos(b) * Math.cos(g);
+  var ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b),
+      cg = Math.cos(g), sg = Math.sin(g);
+  // Columns of the W3C rotation matrix: device x/y/z axes in earth coords.
+  var colX = [ca * cg - sa * sb * sg, cg * sa + ca * sb * sg, -cb * sg];
+  var colY = [-cb * sa, ca * cb, sb];
+  var colZ = [ca * sg + sa * sb * cg, sa * sg - ca * sb * cg, cb * cg];
   return {
-    heading: Math.atan2(-zx, -zy) * 180 / Math.PI,
-    pitch: Math.asin(clamp(-zz, -1, 1)) * 180 / Math.PI
+    alpha: e.alpha, beta: e.beta, gamma: e.gamma,
+    matrix: [colX, colY, colZ],
+    aim: [-colZ[0], -colZ[1], -colZ[2]]  // through the screen, earth coords
   };
 }
-function calibrateGyro(aim){
-  gyro.heading0 = aim.heading; gyro.pitch0 = aim.pitch;
+function yawPitchFromAim(aim){
+  // Aim relative to the calibration frame, split along screen right/up.
+  var m = gyro.calMatrix, v = aim.aim;
+  var rel = [
+    v[0] * m[0][0] + v[1] * m[0][1] + v[2] * m[0][2],
+    v[0] * m[1][0] + v[1] * m[1][1] + v[2] * m[1][2],
+    v[0] * m[2][0] + v[1] * m[2][1] + v[2] * m[2][2]
+  ];
+  var r = rel[0] * gyro.right[0] + rel[1] * gyro.right[1] + rel[2] * gyro.right[2];
+  var u = rel[0] * gyro.up[0] + rel[1] * gyro.up[1] + rel[2] * gyro.up[2];
+  var f = -rel[2];  // forward component (aim is -z in device coords)
+  return {
+    yaw: Math.atan2(r, f) * 180 / Math.PI,
+    pitch: Math.atan2(u, Math.hypot(r, f)) * 180 / Math.PI
+  };
+}
+function calibrateGyro(aim, angle){
+  var axes = screenAxes(angle);
+  gyro.calMatrix = aim.matrix;
+  gyro.calAngle = angle;
+  gyro.right = axes.right; gyro.up = axes.up;
+  gyro.smoothYaw = 0; gyro.smoothPitch = 0; gyro.lastTs = 0;
   gyro.calibrated = true; gyro.pendingCalibrate = false; gyro.active = true;
 }
-function onOrientation(e){
+function onOrientation(e, angleOverride){
   var aim = aimFromOrientation(e);
   if(!aim) return;
-  gyro.last = { alpha: e.alpha, beta: e.beta, gamma: e.gamma,
-                heading: aim.heading, pitch: aim.pitch };
+  gyro.last = aim;
   if(state.screen !== "game") return;
-  if(gyro.pendingCalibrate || !gyro.calibrated) calibrateGyro(aim);
+  var angle = (typeof angleOverride === "number") ? angleOverride
+                                                  : effectiveScreenAngle();
+  if(gyro.pendingCalibrate || !gyro.calibrated){
+    calibrateGyro(aim, angle);
+  } else if(angle !== gyro.calAngle){
+    // The screen flipped to the other landscape side (or rotated into /
+    // out of the portrait window) mid-game: keep the camera where it is
+    // and re-centre the calibration here, instead of inverting the axes.
+    state.baseCam.x = state.camTarget.x;
+    state.baseCam.y = state.camTarget.y;
+    calibrateGyro(aim, angle);
+  }
   if(!gyro.active) return;
-  var dHeading = wrap180(aim.heading - gyro.heading0);
-  var dPitch = aim.pitch - gyro.pitch0;
-  state.camTarget.x = clampCamX(state.baseCam.x + dHeading * PX_PER_DEG_X);
-  state.camTarget.y = clamp(state.baseCam.y - dPitch * PX_PER_DEG_Y,
+  var yp = yawPitchFromAim(aim);
+  // Light adaptive smoothing: fast when really turning, gentle against
+  // hand tremor / sensor noise when holding still. No perceptible lag
+  // on top of the camera lerp in updateGame.
+  var now = (e && typeof e.timeStamp === "number" && e.timeStamp > 0)
+            ? e.timeStamp / 1000
+            : ((window.performance && performance.now) ? performance.now() / 1000 : 0);
+  var dt = gyro.lastTs ? now - gyro.lastTs : 0;
+  gyro.lastTs = now;
+  if(dt <= 0 || dt > 0.25){
+    gyro.smoothYaw = yp.yaw; gyro.smoothPitch = yp.pitch;
+  } else {
+    var diff = Math.hypot(yp.yaw - gyro.smoothYaw, yp.pitch - gyro.smoothPitch);
+    var rate = diff > 3 ? 45 : 20;
+    var k = 1 - Math.exp(-dt * rate);
+    gyro.smoothYaw += (yp.yaw - gyro.smoothYaw) * k;
+    gyro.smoothPitch += (yp.pitch - gyro.smoothPitch) * k;
+  }
+  state.camTarget.x = clampCamX(state.baseCam.x + gyro.smoothYaw * PX_PER_DEG_X);
+  state.camTarget.y = clamp(state.baseCam.y - gyro.smoothPitch * PX_PER_DEG_Y,
                             CAM_MIN_Y, CAM_MAX_Y);
 }
 if(window.addEventListener) window.addEventListener("deviceorientation", onOrientation, false);
@@ -286,14 +384,17 @@ function enterLandscapeFullscreen(){
 }
 
 function requestGyroAndStart(){
+  // Calibrate on the play tap, in the position the phone is held right now.
+  // If orientation events are already flowing, gyro.last is that position.
+  // If permission still has to be granted, the first event after the grant
+  // calibrates instead (pendingCalibrate). The permission promise itself
+  // must never recalibrate: it can resolve after the player has already
+  // started turning, which would snap the camera back to the centre.
   gyro.calibrated = false; gyro.pendingCalibrate = true; gyro.active = false;
+  if(gyro.last) calibrateGyro(gyro.last, effectiveScreenAngle());
   var DOE = window.DeviceOrientationEvent;
   if(DOE && typeof DOE.requestPermission === "function"){
-    DOE.requestPermission().then(function(res){
-      if(res === "granted" && gyro.last) calibrateGyro(gyro.last);
-    }).catch(function(){ /* drag fallback stays available */ });
-  } else if(gyro.last){
-    calibrateGyro(gyro.last);
+    DOE.requestPermission().catch(function(){ /* drag fallback stays available */ });
   }
   enterLandscapeFullscreen();
   startGame();
@@ -303,7 +404,9 @@ function requestGyroAndStart(){
 var pointer = { down: false, x: 0, y: 0, startX: 0, startY: 0, moved: 0 };
 function toDesign(e){
   // Inverse of the draw transform, including the 90-degree rotation used
-  // when the window is portrait. Returns logical frame coordinates.
+  // when the window is portrait. Returns logical frame coordinates
+  // (320-wide in the menu, VW-wide in the game).
+  computeLayout();
   if(view.rotated){
     return { x: (e.clientY - view.offY) / view.scale,
              y: H - (e.clientX - view.offX) / view.scale };
@@ -361,7 +464,7 @@ canvas.addEventListener("pointermove", function(e){
       state.camTarget.x = state.baseCam.x;
       state.camTarget.y = state.baseCam.y;
     } else if(gyro.last){
-      onOrientation({ alpha: gyro.last.alpha, beta: gyro.last.beta, gamma: gyro.last.gamma });
+      onOrientation(gyro.last);
     }
   }
 });
@@ -589,38 +692,32 @@ function drawNoise(name){
   for(var x = 0; x < VW; x += im.naturalWidth) ctx.drawImage(im, x, 0);
 }
 
-/* Menu layout for the widened landscape frame: the tape and overlays scale
-   up uniformly (never stretched) and the buttons spread toward the edges,
-   so the menu fills the width instead of sitting in a 320-wide island.
-   At VW = 320 this reduces to the original positions. */
-function menuScale(){ return Math.min(2.05, 1 + Math.max(0, VW - W) * 0.0056); }
+/* Menu layout: the original 320x240 frame, unscaled. computeLayout()
+   fits that whole frame inside the screen (contain, centred, black at
+   the sides), so the tape and every button are always fully visible --
+   nothing is zoomed up or cropped, however wide the phone is. */
 function menuButtonRect(b){
-  var spread = Math.max(1, (VW - 128) / 200);
-  var size = Math.min(48, 32 * menuScale());
-  var cx = VW / 2 + (b.x + 16 - 160) * spread;
-  var y = Math.min(b.y + Math.min(12, Math.max(0, (VW - W) / 12)), H - size - 2);
-  return { x: cx - size / 2, y: y, size: size };
+  return { x: b.x, y: b.y, size: 32 };
 }
 function drawSpriteScaled(name, x, y, w, h){
   var im = img(name);
   if(imgReady(im)) ctx.drawImage(im, x, y, w, h);
 }
 function drawMenu(){
-  var k = menuScale(), ok = Math.min(k, 1.5);
   ctx.fillStyle = "#000";
-  ctx.fillRect(0, 0, VW, H);
-  // Tape centred, scaled up; its visible centre stays at y = 100.
-  drawSpriteScaled("tape", VW / 2 - 150 * k, 102 + (k - 1) * 18 - 107.5 * k, 300 * k, 225 * k);
+  ctx.fillRect(0, 0, W, H);
+  // Tape at its original size and place (300x225, centre near y = 107).
+  drawSpriteScaled("tape", 10, -5.5, 300, 225);
   if(state.screen === "ejected") return;
   if(state.menuMode === "options")
-    drawSpriteScaled("switch", VW / 2 - 100 * ok, 114 - 16 * ok, 200 * ok, 32 * ok);
+    drawSpriteScaled("switch", 60, 98, 200, 32);
   if(state.menuMode === "macro"){
-    drawSpriteScaled("about", VW / 2 - 100 * ok, 105 - 50 * ok, 200 * ok, 100 * ok);
-    drawSpriteScaled("bestrecord", VW / 2 - 130 * ok, 8, 200 * ok, 20 * ok);
+    drawSpriteScaled("about", 60, 55, 200, 100);
+    drawSpriteScaled("bestrecord", 30, 8, 200, 20);
     ctx.fillStyle = "#fff";
-    ctx.font = "bold " + Math.round(11 * ok) + "px monospace";
+    ctx.font = "bold 11px monospace";
     ctx.textBaseline = "top";
-    ctx.fillText(fmtTime(bestRecord), VW / 2 + 12 * ok, 8 + 2 * ok);
+    ctx.fillText(fmtTime(bestRecord), 172, 10);
   }
   MENU_BUTTONS.forEach(function(b){
     if(b.modes.indexOf(state.menuMode) < 0) return;
@@ -696,6 +793,7 @@ function drawGame(){
 }
 
 function draw(){
+  computeLayout();  // menu contain vs game fill, whichever screen is up
   var s = view.scale * view.dpr;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#000";
@@ -733,10 +831,7 @@ function fit(){
   VW = Math.max(W, Math.round(H * aspect));
   view.winW = winW; view.winH = winH; view.rotated = rotated;
   view.dpr = Math.min(window.devicePixelRatio || 1, 2);
-  view.scale = rotated ? Math.min(winH / VW, winW / H)
-                       : Math.min(winW / VW, winH / H);
-  view.offX = (winW - (rotated ? H : VW) * view.scale) / 2;
-  view.offY = (winH - (rotated ? VW : H) * view.scale) / 2;
+  computeLayout();
   canvas.width = Math.round(winW * view.dpr);
   canvas.height = Math.round(winH * view.dpr);
   canvas.style.width = winW + "px";
@@ -762,6 +857,9 @@ window.__UFO__ = {
   state: state, gyro: gyro, audio: audio, view: view,
   startGame: startGame, toMenu: toMenu, menuTap: menuTap,
   onOrientation: onOrientation, aimFromOrientation: aimFromOrientation,
+  yawPitchFromAim: yawPitchFromAim, calibrateGyro: calibrateGyro,
+  effectiveScreenAngle: effectiveScreenAngle, computeLayout: computeLayout,
+  requestGyroAndStart: requestGyroAndStart,
   updateGame: updateGame, draw: draw, fit: fit, toDesign: toDesign,
   menuButtonRect: menuButtonRect, buttons: MENU_BUTTONS,
   getVW: function(){ return VW; },
