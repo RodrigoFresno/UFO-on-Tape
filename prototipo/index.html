@@ -52,7 +52,7 @@
 var IMG = window.__IMG__||{};
 var SND = window.__SND__||{};
 
-var VERSION = "v16 giro";
+var VERSION = "v17 giro";
 var W = 320, H = 240;   // original logical frame; VW widens it for landscape
 var VW = 320;           // visible logical width (>= W), height stays H
 var CAM_MIN_X = 2, CAM_MAX_X = 3758, CAM_MIN_Y = 0, CAM_MAX_Y = 2484;
@@ -175,7 +175,7 @@ function imgReady(im){ return im && im.complete && im.naturalWidth > 0; }
 /* ---- audio: WebAudio buffers decoded once on first tap ---- */
 var audio = {
   ctx: null, master: null, buffers: {}, decoding: false, ready: false,
-  loops: {}, ambient: 0,
+  loops: {}, loopNodes: {}, ambient: 0,
   resumeCtx: function(){
     // iOS also parks the context in "interrupted" (call, Siri,
     // backgrounding): resume from ANY non-running state, or the
@@ -254,18 +254,38 @@ var audio = {
       g.gain.value = gain;
       src.connect(g); g.connect(this.master);
       src.start(0, offset || 0);
-      return { src: src, gain: g, offset: offset || 0,
-               startedAt: this.ctx.currentTime, paused: false };
+      var node = { src: src, gain: g, offset: offset || 0,
+                   startedAt: this.ctx.currentTime, paused: false };
+      /* Register EVERY loop node, not just the one loops[name]
+         points at: if a duplicate ever gets started (decode race,
+         cache restore, double tap), pausing must silence all of
+         them -- an unregistered orphan is exactly how menu music
+         ends up playing over the game. */
+      if(loop)
+        (this.loopNodes[name] = this.loopNodes[name] || []).push(node);
+      return node;
     } catch(e){ return null; }
   },
   startLoop: function(name, gain, initialOffset){
+    /* Hard gate at the source: the menu music only ever starts
+       while the menu is on screen, the car loop only in game.
+       No caller -- decode callback, pageshow/visibility restore,
+       stray tap -- can start one over the wrong screen. */
+    if(typeof state !== "undefined"){
+      if(name === "menu" && state.screen !== "menu") return;
+      if(name === "car" && state.screen !== "game") return;
+    }
     var existing = this.loops[name];
     // Already playing: leave it alone -- navigating menu/options must
     // never cut or restart the music. Paused: resume where it stopped.
     // No node yet: start at initialOffset (the shared menu-music
     // position handed over from the main game), never from zero
     // unless there is no shared position.
-    if(existing && !existing.paused) return;
+    if(existing && !existing.paused){
+      this.killLoopNodes(name, existing);  // drop any orphan duplicates
+      return;
+    }
+    this.killLoopNodes(name);  // clear dead/orphan nodes before restarting
     var node = this.play(name, gain, true,
                          existing ? existing.offset : (initialOffset || 0));
     if(node) this.loops[name] = node;
@@ -292,10 +312,20 @@ var audio = {
       try { node.src.disconnect(); } catch(e){}
       try { node.src.stop(0); } catch(e){}
     }
+    node.paused = true;
+  },
+  /* Silence every registered node for a loop (optionally keeping
+     the one that is legitimately playing). */
+  killLoopNodes: function(name, keep){
+    var list = this.loopNodes[name] || [];
+    this.loopNodes[name] = keep ? [keep] : [];
+    for(var i = 0; i < list.length; i++)
+      if(list[i] !== keep) this.killNode(list[i]);
   },
   pauseLoop: function(name){
     var node = this.loops[name];
     if(!node || node.paused){
+      this.killLoopNodes(name);  // orphans must not outlive a pause
       /* Menu music never started here (buffer still decoding) but
          the shared record says it is advancing: freeze its current
          point locally, so it does not keep advancing through
@@ -311,7 +341,7 @@ var audio = {
     if(buf && buf.duration > 0 && this.ctx)
       node.offset = ((node.offset || 0) +
                      (this.ctx.currentTime - node.startedAt)) % buf.duration;
-    this.killNode(node);
+    this.killLoopNodes(name);  // tracked node AND any duplicates
     node.src = null; node.paused = true;
   },
   pauseAllLoops: function(){
@@ -320,7 +350,8 @@ var audio = {
   },
   stopLoop: function(name){
     var node = this.loops[name];
-    if(node){ this.killNode(node); delete this.loops[name]; }
+    this.killLoopNodes(name);
+    if(node) delete this.loops[name];
   },
   stopAllLoops: function(){
     var self = this;
@@ -1917,6 +1948,22 @@ function frame(ts){
   var dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0.016;
   lastTs = ts;
   state.time += dt;
+  /* Watchdog, every frame: menu music belongs to the menu only.
+     If a menu node is somehow still sounding over gameplay,
+     eject or splash (orphan duplicate, late decode, cache
+     restore), cut it this frame instead of trusting the
+     one-shot pause at the PLAY tap. Same for the car loop
+     outside the game. */
+  if(state.screen !== "menu"){
+    var menuNode = audio.loops["menu"];
+    if(menuNode && !menuNode.paused) audio.pauseLoop("menu");
+    else if(audio.loopNodes["menu"] && audio.loopNodes["menu"].length)
+      audio.killLoopNodes("menu");
+  }
+  if(state.screen !== "game"){
+    var carNode = audio.loops["car"];
+    if(carNode && !carNode.paused) audio.pauseLoop("car");
+  }
   if(state.screen === "game") updateGame(dt);
   draw();
   requestAnimationFrame(frame);
