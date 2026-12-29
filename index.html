@@ -79,7 +79,7 @@
    (v7): DOM-button permission, deviceorientation primary,
    devicemotion fallback, landscape fullscreen, portrait rotated,
    drag fallback. */
-var VERSION = "v29 iOS";
+var VERSION = "v30 iOS";
 /* v21 (his decision): the blue VHS warning screen is kept in
    standby — all its code (drawGate, gate buttons, enterAfterGate)
    is preserved below but switched OFF, so the game opens
@@ -114,7 +114,8 @@ function fmtTime(s){
 }
 var store = {
   get:function(k){ try{ return window.localStorage.getItem(k); }catch(e){ return null; } },
-  set:function(k,v){ try{ window.localStorage.setItem(k,v); }catch(e){} }
+  set:function(k,v){ try{ window.localStorage.setItem(k,v); }catch(e){} },
+  remove:function(k){ try{ window.localStorage.removeItem(k); }catch(e){} }
 };
 var bestRecord = parseFloat(store.get("ufoOnTapeIOSRecord")||"0")||0;
 /* v17 settings, faithful to the original iOS SETTINGS screen:
@@ -324,25 +325,51 @@ var audio = {
       });
     });
   },
-  play:function(name,gain,loop){
+  play:function(name,gain,loop,offset){
     if(!this.ctx || !this.buffers[name]) return null;
     try{
       var src = this.ctx.createBufferSource();
       src.buffer = this.buffers[name]; src.loop = !!loop;
       var g = this.ctx.createGain(); g.gain.value = gain;
-      src.connect(g); g.connect(this.master); src.start(0);
-      return { src:src, gain:g };
+      src.connect(g); g.connect(this.master);
+      /* v30: offset lets the menu music resume mid-track
+         (coming back from the prototype); startedAt+offset
+         is how loopPosition() knows where it is right now */
+      var off = offset||0;
+      src.start(0, off);
+      return { src:src, gain:g, offset:off,
+               startedAt:this.ctx.currentTime };
     }catch(e){ return null; }
+  },
+  /* v30: current position (seconds, wrapped) of a playing
+     loop, or null if it is not playing */
+  loopPosition:function(name){
+    var node = this.loops[name];
+    if(!node || !this.ctx || !this.buffers[name]) return null;
+    var dur = this.buffers[name].duration;
+    if(!dur || !isFinite(dur)) return null;
+    var pos = ((node.offset||0) +
+               (this.ctx.currentTime -
+                (node.startedAt!=null ? node.startedAt
+                                      : this.ctx.currentTime))) % dur;
+    return pos<0 ? pos+dur : pos;
   },
   startLoop:function(name,gain){
     if(this.loops[name]) return;
+    if(!this.ctx || !this.buffers[name]) return;
     /* v15: never two tracks at once — starting a loop kills
        every other loop first, whatever screen asked for it */
     var self=this;
     Object.keys(this.loops).forEach(function(n){
       if(n!==name) self.stopLoop(n);
     });
-    var node = this.play(name,gain,true);
+    /* v30: only the menu music resumes from the position the
+       other page (prototype) saved; every other loop, and a
+       plain return to the menu from a run, starts at 0 */
+    var offset = (name==="menu_original")
+      ? takeMenuMusicResumeOffset(this.buffers[name].duration)
+      : 0;
+    var node = this.play(name,gain,true,offset);
     if(node) this.loops[name] = node;
   },
   stopLoop:function(name){
@@ -745,6 +772,30 @@ function syncLoops(){
     if(!want || n!==want.name) audio.stopLoop(n);
   });
   if(want) audio.startLoop(want.name, want.gain);
+}
+/* v30: a música do menu CONTINUA entre o principal e o
+   protótipo (pedido dele: "se eu for pro protótipo continua
+   a música que tá no principal" — igual ao jogo principal,
+   sem reiniciar do zero). Contrato com o protótipo, MESMA
+   chave e MESMO formato nos dois lados:
+     localStorage["ufo-menu-music-pos"] =
+       JSON {"pos":<segundos na faixa>,"t":<Date.now() ms>}
+   Ao sair (toque em PROTÓTIPO, e também pagehide), grava a
+   posição atual + timestamp. Ao entrar e a música do menu
+   começar, retoma de pos + tempo que passou desde t (o
+   carregamento da outra página), como se nunca tivesse
+   parado. O valor é consumido ao retomar (removido), pra um
+   retorno comum ao menu depois de uma partida não pular pra
+   posição velha; e só vale se for recente (10 min) — abrir o
+   jogo no dia seguinte começa a música do início, como antes. */
+var MENU_MUSIC_POS_KEY = "ufo-menu-music-pos";
+var MENU_MUSIC_RESUME_MAX_AGE_MS = 10*60*1000;
+function saveMenuMusicPos(){
+  var pos = audio.loopPosition("menu_original");
+  if(pos===null || !isFinite(pos)) return false;
+  store.set(MENU_MUSIC_POS_KEY,
+            JSON.stringify({ pos:pos, t:Date.now() }));
+  return true;
 }
 
 /* ---- state ---- */
@@ -1760,6 +1811,9 @@ function handleTap(p, opts){
         else if(b.name==="scores"){ state.screen="scores"; syncLoops(); }
         else if(b.name==="settings"){ state.screen="settings"; syncLoops(); }
         else if(b.name==="prototipo"){
+          /* v30: grava onde a música do menu está (+timestamp)
+             pro protótipo continuar dela, sem reiniciar */
+          saveMenuMusicPos();
           window.location.href = "prototipo/";
           return;
         }
@@ -4040,6 +4094,9 @@ window.__UFOIOS__={
   gyroWarning:gyroWarning, gyroBtn:gyroBtn,
   syncGyroButton:syncGyroButton, gyroPermissionReady:gyroPermissionReady,
   syncLoops:syncLoops, desiredLoop:desiredLoop,
+  saveMenuMusicPos:saveMenuMusicPos,
+  takeMenuMusicResumeOffset:takeMenuMusicResumeOffset,
+  menuMusicPosKey:MENU_MUSIC_POS_KEY,
   gyroAlreadyOk:gyroAlreadyOk, markGyroOk:markGyroOk,
   isPlayTap:isPlayTap, version:VERSION,
   aimFromOrientation:aimFromOrientation,

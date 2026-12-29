@@ -52,7 +52,7 @@
 var IMG = window.__IMG__||{};
 var SND = window.__SND__||{};
 
-var VERSION = "v14 giro";
+var VERSION = "v16 giro";
 var W = 320, H = 240;   // original logical frame; VW widens it for landscape
 var VW = 320;           // visible logical width (>= W), height stays H
 var CAM_MIN_X = 2, CAM_MAX_X = 3758, CAM_MIN_Y = 0, CAM_MAX_Y = 2484;
@@ -237,7 +237,7 @@ var audio = {
       self.ctx.decodeAudioData(bytes.buffer.slice(0), function(buf){
         self.buffers[name] = buf;
         // Start the current screen's loop as soon as ITS buffer is
-        // ready -- the menu music (UFO_2) must not wait for every
+        // ready -- the menu music must not wait for every
         // ambient sound to decode after the first tap.
         syncLoops();
         done();
@@ -258,13 +258,25 @@ var audio = {
                startedAt: this.ctx.currentTime, paused: false };
     } catch(e){ return null; }
   },
-  startLoop: function(name, gain){
+  startLoop: function(name, gain, initialOffset){
     var existing = this.loops[name];
     // Already playing: leave it alone -- navigating menu/options must
     // never cut or restart the music. Paused: resume where it stopped.
+    // No node yet: start at initialOffset (the shared menu-music
+    // position handed over from the main game), never from zero
+    // unless there is no shared position.
     if(existing && !existing.paused) return;
-    var node = this.play(name, gain, true, existing ? existing.offset : 0);
+    var node = this.play(name, gain, true,
+                         existing ? existing.offset : (initialOffset || 0));
     if(node) this.loops[name] = node;
+  },
+  loopPosition: function(name){
+    var node = this.loops[name], buf = this.buffers[name];
+    if(!node || !buf || !(buf.duration > 0)) return null;
+    var pos = node.offset || 0;
+    if(!node.paused && this.ctx)
+      pos += this.ctx.currentTime - node.startedAt;
+    return ((pos % buf.duration) + buf.duration) % buf.duration;
   },
   killNode: function(node){
     /* Mute + disconnect BEFORE stop(): on iOS a looped
@@ -283,7 +295,18 @@ var audio = {
   },
   pauseLoop: function(name){
     var node = this.loops[name];
-    if(!node || node.paused) return;
+    if(!node || node.paused){
+      /* Menu music never started here (buffer still decoding) but
+         the shared record says it is advancing: freeze its current
+         point locally, so it does not keep advancing through
+         gameplay. The shared record itself is only written when
+         leaving toward the main game (swipe back / pagehide). */
+      if(name === "menu" && !node){
+        var off = sharedMenuMusicOffset();
+        if(off !== null) menuMusicFrozen = off;
+      }
+      return;
+    }
     var buf = this.buffers[name];
     if(buf && buf.duration > 0 && this.ctx)
       node.offset = ((node.offset || 0) +
@@ -312,16 +335,88 @@ var audio = {
     }
   }
 };
-/* The prototype menu plays UFO_2 -- the same music as the main
-   game's Try Again screen -- continuously: it starts on the tap
-   that leaves the splash screen, keeps playing through menu /
+/* The prototype menu plays the SAME music as the main game's menu
+   (menu-original-loop, embedded as "menu") -- UFO_2 is only the main
+   game's Try Again music and does not belong here. It starts on the
+   tap that leaves the splash screen, keeps playing through menu /
    options / about without cutting or restarting, pauses (keeping
-   its position) during gameplay and on eject, and resumes where
-   it left off back in the menu. Splash stays silent until tapped:
-   browsers only unlock audio from that first gesture. */
+   its position) during gameplay and on eject, and resumes where it
+   left off back in the menu. Splash stays silent until tapped:
+   browsers only unlock audio from that first gesture.
+
+   Continuity with the main game (same origin on GitHub Pages),
+   aligned with the main game v30: the menu-music position is
+   shared through localStorage key "ufo-menu-music-pos" as JSON
+   {"pos": seconds, "t": timestamp ms} -- pos = seconds inside the
+   12.25s loop at wall-clock time t (Date.now()). Entering here,
+   the music starts at pos advanced by the elapsed time since t
+   (wrapped over 12.25s), as long as the record is at most 10
+   minutes old; older than that it is ignored and the loop starts
+   from zero. Leaving back to the main game (edge-swipe or
+   pagehide) writes the current position the same way, so the
+   main menu continues the loop instead of restarting it. */
+var MENU_MUSIC_KEY = "ufo-menu-music-pos";
+var MENU_MUSIC_LOOP = 12.25;                 // loop length, seconds
+var MENU_MUSIC_MAX_AGE_MS = 10 * 60 * 1000;  // ignore older records
+var menuMusicSavedAt = 0;   // `t` of the last record we wrote/adopted
+var menuMusicFrozen = null; // shared point frozen before first decode
+function wrapMenuMusicPos(pos){
+  return ((pos % MENU_MUSIC_LOOP) + MENU_MUSIC_LOOP) % MENU_MUSIC_LOOP;
+}
+function saveMenuMusicPosition(){
+  var pos = audio.loopPosition("menu");
+  if(pos === null) pos = menuMusicFrozen;
+  /* Nothing ever played here (e.g. swiping back from the splash,
+     or the buffer never decoded): leave the main game's record
+     untouched -- it keeps advancing on its own, which is exactly
+     the continuity wanted. */
+  if(pos === null) return;
+  var now = Date.now();
+  menuMusicSavedAt = now;
+  store.set(MENU_MUSIC_KEY, JSON.stringify({
+    pos: wrapMenuMusicPos(pos), t: now
+  }));
+}
+function sharedMenuMusic(){
+  try {
+    var rec = JSON.parse(store.get(MENU_MUSIC_KEY) || "null");
+    if(rec && isFinite(rec.pos) && isFinite(rec.t)) return rec;
+  } catch(e){}
+  return null;
+}
+/* Where in the loop the menu music should be right now, per the
+   shared record: pos plus the time elapsed since t, wrapped over
+   the 12.25s loop. Null when there is no usable record (missing,
+   malformed, or older than 10 minutes). */
+function sharedMenuMusicOffset(){
+  var rec = sharedMenuMusic();
+  if(!rec) return null;
+  var elapsedMs = Date.now() - rec.t;
+  if(elapsedMs > MENU_MUSIC_MAX_AGE_MS) return null;
+  return wrapMenuMusicPos(rec.pos + Math.max(0, elapsedMs) / 1000);
+}
 function syncLoops(){
-  if(state.screen === "menu"){ audio.pauseLoop("car"); audio.startLoop("UFO_2", 0.9); }
-  else if(state.screen === "game"){ audio.pauseLoop("UFO_2"); audio.startLoop("car", 0.45); }
+  if(state.screen === "menu"){
+    audio.pauseLoop("car");
+    /* A shared record newer than anything this page wrote means the
+       main game played the menu music after we last did (e.g. this
+       page came back from the back/forward cache): drop our stale
+       paused node and adopt the shared position. */
+    var rec = sharedMenuMusic();
+    if(rec && rec.t > menuMusicSavedAt){
+      menuMusicSavedAt = rec.t;
+      menuMusicFrozen = null;
+      if(audio.loops["menu"] && audio.loops["menu"].paused)
+        audio.stopLoop("menu");
+    }
+    /* A point frozen before the buffer decoded (paused for
+       gameplay) wins over the still-advancing shared record. */
+    var offset = (menuMusicFrozen !== null && !audio.loops["menu"])
+      ? menuMusicFrozen : (sharedMenuMusicOffset() || 0);
+    audio.startLoop("menu", 0.9, offset);
+    if(audio.loops["menu"]) menuMusicFrozen = null;
+  }
+  else if(state.screen === "game"){ audio.pauseLoop("menu"); audio.startLoop("car", 0.45); }
   else if(state.screen === "ejected"){ audio.pauseAllLoops(); }
 }
 
@@ -407,7 +502,8 @@ function toMenu(){
   syncLoops();
 }
 /* Splash tap: the one gesture that unlocks audio. It only enters
-   the menu (starting UFO_2) -- it never falls through to a menu
+   the menu (starting the menu music at the shared position) -- it
+   never falls through to a menu
    button, so the first tap cannot accidentally start the game. */
 function enterFromSplash(){
   if(state.screen !== "splash") return false;
@@ -1126,6 +1222,13 @@ if(window.addEventListener){
                              edgeSwipe.rotated)){
       edgeSwipe.fired = true;
       audio.pauseAllLoops();  // never leak music over the main game
+      /* Hand the menu-music position to the main game (key
+         "ufo-menu-music-pos", {pos, t}): if it was playing here
+         the main menu enters at the continuing point of the loop;
+         if it was paused (gameplay/ejected) it resumes from that
+         exact paused point; if it never started here (splash)
+         the main game's own record is left advancing untouched. */
+      saveMenuMusicPosition();
       window.location.href = "../";
     }
   }, true);
@@ -1858,9 +1961,13 @@ if(window.addEventListener){
   /* Leaving (edge-swipe back to the main game, app switch):
      pause every loop keeping its position, so this page's music
      never leaks over the main game or keeps playing in the
-     background. Coming back, pageshow/visibility resume it. */
+     background, and write the menu-music position to the shared
+     "ufo-menu-music-pos" record so the main game continues the
+     loop from there. Coming back, pageshow/visibility resume it
+     (adopting the shared record if the main game played since). */
   window.addEventListener("pagehide", function(){
     audio.pauseAllLoops();
+    saveMenuMusicPosition();
   });
   if(document.addEventListener)
     document.addEventListener("visibilitychange", function(){
@@ -1879,6 +1986,8 @@ window.__UFO__ = {
   state: state, gyro: gyro, audio: audio, view: view,
   startGame: startGame, toMenu: toMenu, menuTap: menuTap,
   enterFromSplash: enterFromSplash, backRect: backRect, syncLoops: syncLoops,
+  saveMenuMusicPosition: saveMenuMusicPosition,
+  sharedMenuMusicOffset: sharedMenuMusicOffset,
   onOrientation: onOrientation, onMotion: onMotion,
   requestSensorPermissions: requestSensorPermissions,
   retryGyroPermission: retryGyroPermission,
