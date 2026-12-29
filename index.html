@@ -79,7 +79,7 @@
    (v7): DOM-button permission, deviceorientation primary,
    devicemotion fallback, landscape fullscreen, portrait rotated,
    drag fallback. */
-var VERSION = "v28 iOS";
+var VERSION = "v29 iOS";
 /* v21 (his decision): the blue VHS warning screen is kept in
    standby — all its code (drawGate, gate buttons, enterAfterGate)
    is preserved below but switched OFF, so the game opens
@@ -384,39 +384,65 @@ var audio = {
      iPhone speaker would only hiss. */
   /* Passenger voice: one line at a time, over the game sounds,
      in whichever voice SETTINGS picked (feminina/masculina);
-     desligada plays nothing. */
-  voiceNode:null, voiceCount:0, voiceEndsAt:0,
+     desligada plays nothing.
+     v29: a fala só existe DENTRO da partida viva (screen
+     "game" com a bateria ainda de pé). Perdeu — bateria
+     zerou, glitch, TV desligando, papel do Try Again — é
+     silêncio de fala: nenhuma linha nova começa por cima do
+     fim e a que estiver tocando é cortada na hora (cutVoice).
+     A única exceção é a prévia do botão de voz no SETTINGS
+     (preview=true, só dali). voiceEpoch invalida qualquer
+     fala ainda decodificando: se o jogo acabou enquanto o
+     MP3 carregava, ela nunca chega a tocar. */
+  voiceNode:null, voiceCount:0, voiceEndsAt:0, voiceEpoch:0,
   voicePlaying:function(){
     return !!(this.ctx && this.voiceNode &&
               this.ctx.currentTime < this.voiceEndsAt);
   },
+  voiceAllowed:function(preview){
+    if(preview) return true;   /* prévia no SETTINGS */
+    return typeof state!=="undefined" && !!state &&
+           state.screen==="game" && state.gameOverAt<0;
+  },
   stopVoice:function(){
+    this.voiceEpoch++;          /* cancela fala pendente/decodificando */
+    this.voiceEndsAt=0;
     if(this.voiceNode){
+      /* zera e desconecta ANTES do stop(), igual aos loops:
+         no iOS o stop() pode atrasar e a fala vazaria por
+         cima do glitch/Try Again */
+      try{ this.voiceNode.gain.gain.value=0; }catch(e){}
       try{ this.voiceNode.gain.disconnect(); }catch(e){}
+      try{ this.voiceNode.src.disconnect(); }catch(e){}
       try{ this.voiceNode.src.stop(0); }catch(e){}
       this.voiceNode=null;
     }
   },
-  playVoice:function(name){
+  playVoice:function(name,preview){
     if(!voiceOn() || !this.ctx) return false;
+    if(!this.voiceAllowed(preview)) return false;
     name = voiceFile(name);
     if(!this.buffers[name]){
       /* buffer still decoding (rushed through the gate):
          fetch/decode just this line and play it if it is
-         still fresh, instead of dropping her first line */
-      var self=this, askedAt=Date.now();
+         still fresh AND still allowed, instead of dropping
+         her first line — never after losing (v29) */
+      var self=this, askedAt=Date.now(), epoch=this.voiceEpoch;
       sndBuf(name).then(function(buf){
         return new Promise(function(res,rej){
           self.ctx.decodeAudioData(buf,res,rej);
         });
       }).then(function(decoded){
         self.buffers[name]=decoded;
-        if(Date.now()-askedAt<2500) self.playVoice(name);
+        if(Date.now()-askedAt<2500 && epoch===self.voiceEpoch)
+          self.playVoice(name,preview);
       }).catch(function(){});
       return false;
     }
     if(this.voiceNode){
+      try{ this.voiceNode.gain.gain.value=0; }catch(e){}
       try{ this.voiceNode.gain.disconnect(); }catch(e){}
+      try{ this.voiceNode.src.disconnect(); }catch(e){}
       try{ this.voiceNode.src.stop(0); }catch(e){}
       this.voiceNode=null;
     }
@@ -679,7 +705,8 @@ var audio = {
    tap-to-start screen is up — downloading needs no gesture,
    only playing does, so the opening tap decodes and the
    music starts with the menu, not a beat after it. */
-audio.menuPreload = sndBuf("menu_original").catch(function(){ return null; });
+audio.menuPreload = sndBuf("menu_original")
+  .catch(function(){ return null; });
 /* v15 music arbiter, corrected in v16 per Rodrigo: exactly
    one loop per screen, decided in one place and re-asserted
    every frame (see frame()), so no path — PLAY, losing,
@@ -781,15 +808,30 @@ function resetTimers(){
 }
 function say(text, secs){
   if(!voiceOn()) return;   /* captions follow the voice choice */
+  /* v29: legenda também só na partida viva — nada por cima do fim */
+  if(state.screen!=="game" || state.gameOverAt>=0) return;
   state.subtitle = text;
   state.subtitleUntil = state.elapsed + (secs||2.6);
+}
+/* v29: corta a fala AGORA e apaga as legendas junto. Chamado
+   no instante em que perde (bateria zerou), no finishRun
+   (antes de congelar o frame do glitch, pra legenda não ficar
+   assada na imagem), ao chegar no papel do Try Again, ao
+   voltar pro menu e ao apertar PLAY/Try Again — ou seja,
+   nenhum caminho deixa fala tocando por cima do fim; no fim
+   só ficam os efeitos (glitch/TV) e a música do Try Again. */
+function cutVoice(){
+  audio.stopVoice();
+  state.subtitle=""; state.subtitleUntil=0;
+  state.voiceCaption=""; state.voiceCaptionUntil=0;
 }
 /* v22 — regras das falas: nunca uma por cima da outra e um
    respiro (cooldown) entre frases. Susto/espanto SÓ com o UFO
    bem enquadrado na filmagem, espaçado (9–19s, sem repetir a
    mesma seguida), como gente assustada de verdade; direção/
    perdendo SÓ fora do alcance de visão, conforme o lado real
-   por onde ele saiu. Início e game over seguem os de sempre. */
+   por onde ele saiu. v29: game over NÃO tem fala — perdeu,
+   cortou tudo (ver cutVoice). */
 /* v25: SEM voz IA — o Rodrigo gravou as frases ele mesmo
    ("Puta que pariu, olha esse disco voador, caralho, que
    coisa foda!", "Meu caralho, tu tá gravando aquilo ali!",
@@ -812,8 +854,9 @@ function say(text, secs){
    Mesmas palavras
    nas duas vozes; legenda fiel ao que ele falou:
    [feminina, masculina, arquivo]. Susto só enquadrado,
-   direção só fora do quadro, perdendo/game over no
-   "Não, você vai perder". O glitch soluço fica. */
+   direção só fora do quadro, perdendo (ainda jogando) no
+   "Não, você vai perder" — v29: no game over, silêncio.
+   O glitch soluço fica. */
 function voiceText(fem,masc){
   return settings.voice==="masculina" ? masc : fem;
 }
@@ -835,6 +878,9 @@ var SUSTO_LINES=[
    "voz_susto_bemali"]];
 function sayVoice(text, snd, secs, force){
   if(!voiceOn()) return false;
+  /* v29: nem com force — fora da partida viva não sai fala
+     nem legenda (o force é só pra fala de abertura, já em jogo) */
+  if(state.screen!=="game" || state.gameOverAt>=0) return false;
   if(!force && (audio.voicePlaying() ||
                 state.elapsed < state.nextVoiceAt)) return false;
   say(text, secs||3);
@@ -845,7 +891,7 @@ function sayVoice(text, snd, secs, force){
   return ok;
 }
 function updateVoiceRules(t,cx,cy){
-  if(!voiceOn() || state.gameOverAt>=0) return;
+  if(!voiceOn() || state.screen!=="game" || state.gameOverAt>=0) return;
   var sx=cx-state.cam.x, sy=cy-state.cam.y;
   var visible=(sx>-10 && sx<VW+10 && sy>-10 && sy<H+10);
   var wellFramed=(sx>VW*0.10 && sx<VW*0.90 &&
@@ -915,7 +961,8 @@ function cycleVoice(){
   settings.voice = settings.voice==="feminina" ? "masculina"
                  : settings.voice==="masculina" ? "off" : "feminina";
   saveSettings();
-  if(voiceOn()) audio.playVoice("voz_gravando");
+  /* preview=true: a única fala fora da partida (prévia no SETTINGS) */
+  if(voiceOn()) audio.playVoice("voz_gravando",true);
   else audio.stopVoice();
   return settings.voice;
 }
@@ -923,6 +970,7 @@ function applySoundSetting(){
   if(audio.master) audio.master.gain.value = settings.sound ? 1 : 0;
 }
 function startGame(){
+  cutVoice();   /* v29: nada da partida anterior vaza pra esta */
   state.screen = "game";
   state.elapsed = 0;
   state.cam = { x:startCamX(), y:1250 };
@@ -954,6 +1002,7 @@ function startGame(){
   syncLoops(); syncGyroButton();
 }
 function toMenu(){
+  cutVoice();   /* v29: fala não acompanha pro menu */
   state.screen = "menu";
   syncLoops(); syncGyroButton();
 }
@@ -1047,6 +1096,10 @@ function captureCrtSnapshot(){
   }
 }
 function finishRun(){
+  /* v29: perdeu = cortou a fala e a legenda na hora, antes de
+     congelar o frame — nada falando/legendado por cima do
+     glitch, da TV desligando ou do papel do Try Again */
+  cutVoice();
   state.finalTime = state.elapsed;
   saveRecord();
   captureCrtSnapshot();
@@ -1552,6 +1605,7 @@ function requestGyroAndStart(opts){
   gyro.orientationEvents=0; gyro.motionEvents=0;
   gyro.playStartedAt=nowMs();
   enterLandscapeFullscreen();
+  cutVoice();   /* v29: PLAY/Try Again sem fala por cima do power-on */
   capturePowerSnapshot();
   state.screen="poweron"; state.powerT=0; state.loadT=0;
   state.powerOnCount++;
@@ -1617,8 +1671,7 @@ function isPlayTap(p){
    controls sit exactly where they are drawn, at any width. */
 function settingsLayout(){
   /* v18: geometry measured on the photoreal camera body
-     (assets/img/settings-body.webp, generated from the video
-     frame): grille left, two round buttons under it, raised
+     (assets/img/settings-body.webp, generated from the video: grille left, two round buttons under it, raised
      panel right with five pill slots. One layout feeds the
      drawing and the hit tests, so every control sits exactly
      on the body at any width. */
@@ -2262,7 +2315,9 @@ function updateGame(dt){
         }
         if(state.battery===0){
           state.gameOverAt=t+0.9;
-          say("Ah, não…",1.2);
+          /* v29: perdeu aqui — corta a fala e a legenda já,
+             sem esperar o glitch (0.9s depois) */
+          cutVoice();
           break;
         }
       }
@@ -3410,8 +3465,8 @@ function drawGame(hideHud){
   ctx.shadowColor="rgba(0,0,0,0.65)"; ctx.shadowBlur=4;
   ctx.fillText(fmtTime(t),VW-24,H-18);
   ctx.restore();
-  /* girlfriend subtitle */
-  if(state.subtitle && t<state.subtitleUntil){
+  /* girlfriend subtitle (v29: some junto quando perde) */
+  if(state.subtitle && t<state.subtitleUntil && state.gameOverAt<0){
     ctx.save();
     ctx.font="italic 600 17px Helvetica, Arial, sans-serif";
     ctx.textAlign="center"; ctx.textBaseline="bottom";
@@ -3864,16 +3919,7 @@ function drawGameOver(){
   }
   ctx.restore();
   drawFlickerOverlay(state.time+3.7);
-  /* her game-over line, captioned under the paper */
-  if(state.voiceCaption && state.time<state.voiceCaptionUntil){
-    ctx.save();
-    ctx.font="bold 15px Helvetica, Arial, sans-serif";
-    ctx.textAlign="center"; ctx.textBaseline="bottom";
-    ctx.shadowColor="rgba(0,0,0,0.9)"; ctx.shadowBlur=4;
-    ctx.fillStyle="#fff";
-    ctx.fillText(state.voiceCaption,VW/2,H-10);
-    ctx.restore();
-  }
+  /* v29: sem fala nem legenda no papel do Try Again */
   /* after the tube dies the paper screen emerges from the dark */
   if(state.paperT<1){
     ctx.fillStyle="rgba(0,0,0,"+(1-state.paperT).toFixed(3)+")";
@@ -3942,14 +3988,9 @@ function frame(ts){
       audio.playCrtOff();
     if(state.flashT>=FLASH_DURATION){
       state.screen="gameover"; state.paperT=0; syncLoops();
-      /* "Can I please have my camera back now?" */
-      if(voiceOn()){
-        state.voiceCaption=voiceText(
-          "Não, você vai perder, não, não, não!",
-          "Não, você vai perder, não, não, não!");
-        state.voiceCaptionUntil=state.time+3.9;
-        audio.playVoice("voz_camera");
-      }
+      /* v29: papel do Try Again sem fala nem legenda — só a
+         música UFO_2 (syncLoops). cutVoice de novo por garantia. */
+      cutVoice();
     }
   } else if(state.screen==="gameover" && state.paperT<1){
     state.paperT=Math.min(1,state.paperT+dt/0.28);
@@ -4029,6 +4070,7 @@ window.__UFOIOS__={
   voiceOn:voiceOn, voiceLabel:voiceLabel, voiceFile:voiceFile,
   cycleVoice:cycleVoice, blueGateEnabled:BLUE_GATE_ENABLED,
   updateVoiceRules:updateVoiceRules, sustoLines:SUSTO_LINES, sayVoice:sayVoice,
+  cutVoice:cutVoice,
   crtOffDuration:CRT_OFF_DURATION, drawFlash:drawFlash,
   glitchTapeDuration:GLITCH_TAPE_DURATION,
   glitchBarsDuration:GLITCH_BARS_DURATION,
