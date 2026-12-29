@@ -6,10 +6,10 @@
 <meta name="theme-color" content="#000000">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
-<meta name="apple-mobile-web-app-title" content="UFO on Tape">
+<title>UFO on Tape</title>
 <link rel="icon" type="image/png" href="../icon.png">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
-<title>UFO on Tape</title>
+<meta name="apple-mobile-web-app-title" content="UFO on Tape">
 <style>
   html,body{margin:0;padding:0;background:#000;width:100%;height:100%;overflow:hidden;overscroll-behavior:none}
   body{position:fixed;inset:0}
@@ -36,7 +36,6 @@
 <script src="img-4.js"></script>
 <script src="img-5.js"></script>
 <script src="img-6.js"></script>
-<script src="img-7.js"></script>
 <script src="snd-0.js"></script>
 <script src="snd-1.js"></script>
 <script src="snd-2.js"></script>
@@ -50,9 +49,10 @@
 /* UFO on Tape — faithful port of Nicolai Troshinsky's PC prototype (MMF2, 320x240).
    Mouse replaced by the phone gyroscope, as in the iOS version.
    All art and sounds extracted from the original UOT.exe. */
+var IMG = window.__IMG__||{};
+var SND = window.__SND__||{};
 
-
-var VERSION = "v11 giro";
+var VERSION = "v12 giro";
 var W = 320, H = 240;   // original logical frame; VW widens it for landscape
 var VW = 320;           // visible logical width (>= W), height stays H
 var CAM_MIN_X = 2, CAM_MAX_X = 3758, CAM_MIN_Y = 0, CAM_MAX_Y = 2484;
@@ -120,6 +120,47 @@ function clearGyroOk(){
   if(gyroOkFlag){ gyroOkFlag = false; store.remove("ufo-gyro-ok"); }
 }
 var bestRecord = parseFloat(store.get("ufoOnTapeRecord") || "0") || 0;
+
+/* ---- difficulty (prototype addition, chosen in Options) ----
+   NORMAL keeps the approved speed scale, minus the dead stretches
+   where the saucer sat parked; FACIL is slower and more predictable;
+   DIFICIL is much faster, flees the frame harder and dashes often.
+   Saved so the next matches keep the chosen level. */
+var DIFFICULTY_ORDER = ["facil", "normal", "dificil"];
+var DIFFICULTIES = {
+  facil:   { label: "F\u00c1CIL",   speed: 0.55, flee: 0.35, accel: 380,
+             wanderMin: 2.6, wanderMax: 4.2, wanderTurn: 0.75,
+             dash: 0.08, dive: 0.22, climb: 0.18, dashMul: 1.45,
+             proxRate: 0.38, minSpeed: 48, maxSpeed: 260,
+             modeGapMin: 2.6, modeGapMax: 4.2 },
+  normal:  { label: "NORMAL",  speed: 1.0,  flee: 1.0,  accel: 620,
+             wanderMin: 1.5, wanderMax: 2.7, wanderTurn: 1.7,
+             dash: 0.22, dive: 0.30, climb: 0.24, dashMul: 1.85,
+             proxRate: 0.62, minSpeed: 78, maxSpeed: 640,
+             modeGapMin: 1.6, modeGapMax: 2.8 },
+  dificil: { label: "DIF\u00cdCIL", speed: 1.72, flee: 1.9, accel: 1150,
+             wanderMin: 0.65, wanderMax: 1.35, wanderTurn: 3.1,
+             dash: 0.42, dive: 0.34, climb: 0.28, dashMul: 2.15,
+             proxRate: 0.9, minSpeed: 145, maxSpeed: 920,
+             modeGapMin: 0.8, modeGapMax: 1.6 }
+};
+var difficulty = (function(){
+  var v = store.get("ufoOnTapeDifficulty");
+  return DIFFICULTIES[v] ? v : "normal";
+})();
+function setDifficulty(d){
+  if(!DIFFICULTIES[d]) return;
+  difficulty = d;
+  store.set("ufoOnTapeDifficulty", d);
+  if(typeof state !== "undefined") state.difficulty = d;
+}
+function difficultyRects(){
+  return [
+    { key: "facil",   x: 38,  y: 142, w: 72, h: 24 },
+    { key: "normal",  x: 116, y: 142, w: 84, h: 24 },
+    { key: "dificil", x: 206, y: 142, w: 76, h: 24 }
+  ];
+}
 
 /* ---- images ---- */
 var images = {};
@@ -211,7 +252,12 @@ var state = {
   // game
   elapsed: 0, cam: { x: 2000, y: 1250 }, camTarget: { x: 2000, y: 1250 },
   baseCam: { x: 2000, y: 1250 },
-  ufo: { x: 2150, y: 1350, angle: 0, targetAngle: 0, speed: 60, stoppedUntil: 0 },
+  difficulty: difficulty,
+  camVel: { x: 0, y: 0 },
+  ufo: { x: 2160, y: 1360, vx: 0, vy: 0, angle: 0, targetAngle: 0,
+         speed: 0, proximity: 0.38, mode: "cruise", modeUntil: 0,
+         nextModeAt: 2.5, nextWanderAt: 0, dashAngle: 0,
+         fleeAngle: 0, stoppedUntil: 0 },
   battery: 3, drainAcc: 0, gameOverAt: -1,
   skyOff: { x: 120, y: 70 }, carOff: { x: 170, y: 120 }, noiseOff: { x: 0, y: 0 },
   scenery: [], birds: [], birdPlacerY: 16,
@@ -256,8 +302,16 @@ function startGame(){
   state.cam = { x: startCamX(), y: 1250 };
   state.camTarget = { x: startCamX(), y: 1250 };
   state.baseCam = { x: startCamX(), y: 1250 };
-  state.ufo = { x: 2150, y: 1350, angle: Math.random() * Math.PI * 2,
-                targetAngle: Math.random() * Math.PI * 2, speed: 60, stoppedUntil: 0 };
+  state.difficulty = difficulty;
+  state.camVel = { x: 0, y: 0 };
+  var startAngle = Math.random() * Math.PI * 2;
+  state.ufo = { x: 2160, y: 1360,
+                vx: Math.cos(startAngle) * 90, vy: Math.sin(startAngle) * 90,
+                angle: startAngle, targetAngle: startAngle, speed: 90,
+                proximity: 0.38, mode: "cruise", modeUntil: 0,
+                nextModeAt: 2.2 + Math.random() * 1.5, nextWanderAt: 0,
+                dashAngle: startAngle, fleeAngle: startAngle,
+                stoppedUntil: 0 };
   state.battery = 3; state.drainAcc = 0; state.gameOverAt = -1;
   state.skyOff = { x: 120, y: 70 }; state.carOff = { x: 170, y: 120 };
   state.noiseOff = { x: 0, y: 0 };
@@ -792,6 +846,17 @@ function isPlayTap(p){
          p.y >= r.y - 6 && p.y <= r.y + r.size + 6;
 }
 function menuTap(p, opts){
+  if(state.menuMode === "options"){
+    var rects = difficultyRects();
+    for(var d = 0; d < rects.length; d++){
+      var dr = rects[d];
+      if(p.x >= dr.x - 4 && p.x <= dr.x + dr.w + 4 &&
+         p.y >= dr.y - 4 && p.y <= dr.y + dr.h + 4){
+        setDifficulty(dr.key);
+        return;
+      }
+    }
+  }
   for(var i = 0; i < MENU_BUTTONS.length; i++){
     var b = MENU_BUTTONS[i];
     if(b.modes.indexOf(state.menuMode) < 0) continue;
@@ -964,19 +1029,168 @@ function spawnDenominator(t){
   if(t < 30) return 7; if(t < 60) return 6; if(t < 120) return 5;
   if(t < 180) return 4; return 3;
 }
-function ufoSpeedValue(t){
-  if(t < 5) return 60;
-  if(t < 10) return 2;
-  if(t < 20) return 10;
-  var bases = [10, 20, 40, 50, 60, 70, 80, 90, 100];
-  var band = Math.min(bases.length - 1, Math.floor((t - 20) / 20));
-  if(band !== state.speedBand){ state.speedBand = band; state.speedRoll = rand(20); }
-  return bases[band] + state.speedRoll;
+/* Saucer flight, like the main game: it does not want to be filmed.
+   It flees the centre of the frame while it is being recorded,
+   accelerates progressively as the tape runs, changes direction
+   unpredictably, dashes out of frame, and dives down growing big
+   close to the camera / climbs away small and far. Velocity is
+   steered smoothly (acceleration-limited), never teleported, so
+   there is no tremble and no parked stretch. Difficulty scales
+   cruise speed, flee strength, turn unpredictability and dashes. */
+function ufoCruiseSpeed(t){
+  var diff = DIFFICULTIES[difficulty];
+  return (96 + Math.min(228, t * 1.5)) * diff.speed;
 }
-function ufoJitterAmp(t){
-  if(t < 10) return 5; if(t < 30) return 10; if(t < 60) return 15;
-  if(t < 90) return 20; if(t < 120) return 30; if(t < 140) return 40;
-  if(t < 160) return 50; if(t < 180) return 60; return 70;
+function ufoSpeedValue(t){ return ufoCruiseSpeed(t); }
+function ufoScale(u){ return 0.55 + 1.25 * u.proximity; }
+function ufoBaseSize(t){
+  var im = img(ufoImageName(t));
+  if(imgReady(im)) return { w: im.naturalWidth, h: im.naturalHeight };
+  var w = 20 + ufoStage(t) * 15;
+  return { w: w, h: Math.round(w / 3) };
+}
+function updateUfo(dt){
+  var t = state.elapsed, u = state.ufo, diff = DIFFICULTIES[difficulty];
+  if(state.gameOverAt >= 0){
+    var decay = Math.exp(-dt * 4);
+    u.vx *= decay; u.vy *= decay;
+    u.x += u.vx * dt; u.y += u.vy * dt;
+    u.speed = Math.hypot(u.vx, u.vy);
+    return;
+  }
+  var cruise = ufoCruiseSpeed(t);
+  var frameCx = state.cam.x + VW / 2, frameCy = state.cam.y + H / 2;
+  var fdx = u.x - frameCx, fdy = u.y - frameCy;
+  var ndx = fdx / (VW / 2), ndy = fdy / (H / 2);
+  var ndist = Math.hypot(ndx, ndy);
+
+  // behaviour mode: cruise / dive (down, big, near) / climb (up,
+  // small, far) / dash (burst out of the frame)
+  if(t >= u.nextModeAt){
+    var roll = Math.random(), dur;
+    if(roll < diff.dash){
+      u.mode = "dash"; dur = 0.5 + Math.random() * 0.5;
+      // dash away from where the camera is pointing when filmed,
+      // otherwise along a fresh unpredictable heading
+      u.dashAngle = (ndist < 1.6)
+        ? Math.atan2(fdy, fdx) + (Math.random() - 0.5) * 0.9
+        : u.targetAngle + (Math.random() - 0.5) * diff.wanderTurn;
+      if(Math.hypot(fdx, fdy) < 12) u.dashAngle = u.fleeAngle;
+    } else if(roll < diff.dash + diff.dive){
+      u.mode = "dive"; dur = 1.7 + Math.random() * 1.1;
+    } else if(roll < diff.dash + diff.dive + diff.climb){
+      u.mode = "climb"; dur = 1.7 + Math.random() * 1.1;
+    } else {
+      u.mode = "cruise"; dur = 1.4 + Math.random() * 1.4;
+    }
+    u.modeUntil = t + dur;
+    u.nextModeAt = u.modeUntil + diff.modeGapMin +
+      Math.random() * (diff.modeGapMax - diff.modeGapMin);
+  }
+  if(u.mode !== "cruise" && t >= u.modeUntil) u.mode = "cruise";
+
+  // proximity: dive brings it down big and close, climb sends it
+  // up small and far, cruise settles in between
+  var proxTarget = u.mode === "dive" ? 1 : (u.mode === "climb" ? 0 : 0.38);
+  var proxStep = diff.proxRate * dt;
+  u.proximity += clamp(proxTarget - u.proximity, -proxStep, proxStep);
+  u.proximity = clamp(u.proximity, 0, 1);
+
+  // wander heading, re-rolled on the difficulty's clock; FACIL
+  // only nudges it (predictable), DIFICIL can reverse outright
+  if(t >= u.nextWanderAt){
+    u.targetAngle += (Math.random() * 2 - 1) * diff.wanderTurn;
+    u.nextWanderAt = t + diff.wanderMin +
+      Math.random() * (diff.wanderMax - diff.wanderMin);
+  }
+
+  var depthMul = 0.8 + 0.45 * u.proximity;  // near crosses faster
+  var desX, desY;
+  if(u.mode === "dash"){
+    desX = Math.cos(u.dashAngle) * cruise * diff.dashMul * depthMul;
+    desY = Math.sin(u.dashAngle) * cruise * diff.dashMul * depthMul;
+  } else {
+    // Well inside the frame it is being filmed: the wander fades
+    // out and the flee below takes over, so it slips decisively
+    // away instead of cancelling out and hovering in the centre.
+    var wanderMul = ndist < 1 ? 0.3 + 0.7 * ndist : 1;
+    desX = Math.cos(u.targetAngle) * cruise * depthMul * wanderMul;
+    desY = Math.sin(u.targetAngle) * cruise * depthMul * wanderMul;
+    if(u.mode === "dive") desY += cruise * 0.8;
+    else if(u.mode === "climb") desY -= cruise * 0.85;
+  }
+
+  // flee the recording: the closer to the centre of the frame
+  // (the more it is being filmed), the harder it pushes away
+  if(ndist < 1.7){
+    var fmag = Math.hypot(fdx, fdy);
+    var fx, fy;
+    if(fmag < 12){
+      // dead centre: keep escaping along its current motion
+      if(u.speed > 20) u.fleeAngle = Math.atan2(u.vy, u.vx);
+      fx = Math.cos(u.fleeAngle); fy = Math.sin(u.fleeAngle);
+    } else {
+      fx = fdx / fmag; fy = fdy / fmag;
+      u.fleeAngle = Math.atan2(fy, fx);
+    }
+    var flee = cruise * 0.95 * diff.flee *
+               clamp(1.3 - ndist * 0.62, 0, 1.3);
+    desX += fx * flee;
+    desY += fy * flee;
+    // a camera panning after it makes it slip away in the pan's
+    // own direction, like the main game
+    desX += state.camVel.x * 0.22 * diff.flee;
+    desY += state.camVel.y * 0.22 * diff.flee;
+  }
+
+  // World bounds: reflect the heading itself (a bounce), plus a
+  // decisive inward desired component. A proportional push alone
+  // cancels the cruise velocity and parks the saucer oscillating
+  // on the boundary line.
+  if(u.x < 650 && Math.cos(u.targetAngle) < 0)
+    u.targetAngle = Math.PI - u.targetAngle;
+  else if(u.x > 3850 && Math.cos(u.targetAngle) > 0)
+    u.targetAngle = Math.PI - u.targetAngle;
+  if(u.y < 430 && Math.sin(u.targetAngle) < 0)
+    u.targetAngle = -u.targetAngle;
+  else if(u.y > 2520 && Math.sin(u.targetAngle) > 0)
+    u.targetAngle = -u.targetAngle;
+  if(u.mode === "dash"){
+    if((u.x < 650 && Math.cos(u.dashAngle) < 0) ||
+       (u.x > 3850 && Math.cos(u.dashAngle) > 0))
+      u.dashAngle = Math.PI - u.dashAngle;
+    if((u.y < 430 && Math.sin(u.dashAngle) < 0) ||
+       (u.y > 2520 && Math.sin(u.dashAngle) > 0))
+      u.dashAngle = -u.dashAngle;
+  }
+  if(u.x < 650) desX = Math.max(desX, cruise * 0.75);
+  else if(u.x > 3850) desX = Math.min(desX, -cruise * 0.75);
+  if(u.y < 430) desY = Math.max(desY, cruise * 0.75);
+  else if(u.y > 2520) desY = Math.min(desY, -cruise * 0.75);
+
+  // never parked, never absurd: floor and cap the desired speed
+  var desMag = Math.hypot(desX, desY);
+  if(desMag < diff.minSpeed){
+    var a = desMag > 1 ? Math.atan2(desY, desX) : u.targetAngle;
+    desX = Math.cos(a) * diff.minSpeed;
+    desY = Math.sin(a) * diff.minSpeed;
+    desMag = diff.minSpeed;
+  } else if(desMag > diff.maxSpeed){
+    desX *= diff.maxSpeed / desMag;
+    desY *= diff.maxSpeed / desMag;
+  }
+
+  // acceleration-limited steering: smooth, no tremble or lag snap
+  var dvx = desX - u.vx, dvy = desY - u.vy;
+  var dvMag = Math.hypot(dvx, dvy), maxDv = diff.accel * dt;
+  if(dvMag > maxDv && dvMag > 0){
+    dvx *= maxDv / dvMag; dvy *= maxDv / dvMag;
+  }
+  u.vx += dvx; u.vy += dvy;
+  u.x = clamp(u.x + u.vx * dt, 60, 4440);
+  u.y = clamp(u.y + u.vy * dt, 90, 2810);
+  u.speed = Math.hypot(u.vx, u.vy);
+  if(u.speed > 1) u.angle = Math.atan2(u.vy, u.vx);
 }
 function ufoStage(t){ return Math.min(39, Math.floor(t / 8)); }
 function ufoImageName(t){ return "ufo_" + Math.max(1, ufoStage(t)); }
@@ -993,8 +1207,14 @@ function updateGame(dt){
 
   // camera smoothing toward gyro/drag target
   var k = 1 - Math.exp(-dt * 18);
+  var prevCamX = state.cam.x, prevCamY = state.cam.y;
   state.cam.x += (state.camTarget.x - state.cam.x) * k;
   state.cam.y += (state.camTarget.y - state.cam.y) * k;
+  if(dt > 0){
+    var vk = 1 - Math.exp(-dt * 8);
+    state.camVel.x += ((state.cam.x - prevCamX) / dt - state.camVel.x) * vk;
+    state.camVel.y += ((state.cam.y - prevCamY) / dt - state.camVel.y) * vk;
+  }
 
   // handheld jitter every 50 ms
   if(every("jitter", 0.05, dt)){
@@ -1004,12 +1224,8 @@ function updateGame(dt){
     state.carOff.y = clamp(state.carOff.y + (Math.random() - Math.random()) * 20, 40, 200);
     state.noiseOff.x = (Math.random() - Math.random()) * 20;
     state.noiseOff.y = (Math.random() - Math.random()) * 20;
-    // UFO position jitter, growing with time
-    var amp = ufoJitterAmp(t);
-    if(state.gameOverAt < 0){
-      u.x += (Math.random() - Math.random()) * amp;
-      u.y += (Math.random() - Math.random()) * Math.min(amp, 60);
-    }
+    // The saucer itself is never jitter-teleported any more: its
+    // flight is velocity-steered in updateUfo() (no tremble).
     // scenery / bird jitter
     state.scenery.forEach(function(s){
       s.jx = (Math.random() - Math.random()) * (s.kind === "tree" ? 20 : 10);
@@ -1021,35 +1237,13 @@ function updateGame(dt){
     });
   }
 
-  // UFO direction re-roll every 2 s
-  if(every("ufoDir", 2, dt)) u.targetAngle = Math.random() * Math.PI * 2;
-  // edge steering back inside
-  if(u.x < 800 || u.x > 4000 || u.y < 400 || u.y > 2600){
-    u.targetAngle = Math.atan2(1500 - u.y, 2250 - u.x) + (Math.random() - 0.5) * 0.6;
-  }
-  // possible stop after 60 / 120 s in the central area
-  if(every("stopRoll", 1, dt) && t > 60 && state.gameOverAt < 0 &&
-     u.x > 300 && u.x < 3200 && u.y > 300 && u.y < 2600){
-    var denom = t < 120 ? 5 : (t < 180 ? 4 : 3);
-    if(rand(denom) === 1) u.stoppedUntil = t + 2;
-  }
-  // turn smoothly toward target direction, then move
-  var da = wrap180((u.targetAngle - u.angle) * 180 / Math.PI) * Math.PI / 180;
-  u.angle += clamp(da, -dt * 3, dt * 3);
-  u.speed = ufoSpeedValue(t);
-  if(state.gameOverAt < 0 && t >= u.stoppedUntil){
-    var px = u.speed * 3.5; // MMF Ball speed units -> px/s
-    u.x += Math.cos(u.angle) * px * dt;
-    u.y += Math.sin(u.angle) * px * dt;
-  }
-  u.x = clamp(u.x, 0, 4400); u.y = clamp(u.y, 0, 2900);
+  updateUfo(dt);
 
   // battery: refills while UFO overlaps the camera frame, drains outside
-  var uimg = img(ufoImageName(t));
-  var uw = imgReady(uimg) ? uimg.naturalWidth : 20;
-  var uh = imgReady(uimg) ? uimg.naturalHeight : 7;
-  var inFrame = (u.x + uw * 0.8 > state.cam.x && u.x + uw * 0.2 < state.cam.x + VW &&
-                 u.y + uh * 0.8 > state.cam.y && u.y + uh * 0.2 < state.cam.y + H);
+  var ubase = ufoBaseSize(t), uscale = ufoScale(u);
+  var uw = ubase.w * uscale, uh = ubase.h * uscale;
+  var inFrame = (u.x + uw * 0.3 > state.cam.x && u.x - uw * 0.3 < state.cam.x + VW &&
+                 u.y + uh * 0.3 > state.cam.y && u.y - uh * 0.3 < state.cam.y + H);
   if(state.gameOverAt < 0){
     if(inFrame){ state.battery = 3; state.drainAcc = 0; }
     else {
@@ -1187,15 +1381,50 @@ function drawMenu(){
   ctx.font = "9px monospace";
   ctx.textAlign = "left";
   ctx.textBaseline = "bottom";
-  var marker = VERSION;
+  var marker = VERSION + " \u00b7 " + DIFFICULTIES[difficulty].label;
   if(gyro.permissionOrientation !== "unknown" ||
      gyro.permissionMotion !== "unknown")
     marker += " | " + gyroStatusText();
   ctx.fillText(marker, 6, 237);
   ctx.textBaseline = "top";
   if(state.screen === "ejected") return;
-  if(state.menuMode === "options")
+  if(state.menuMode === "options"){
     drawSpriteScaled("switch", 60, 98, 200, 32);
+    // Difficulty selector on the dark body of the tape, under the
+    // original switch text: the tape art itself is untouched.
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.font = "8px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillText("D I F I C U L D A D E", 160, 131);
+    difficultyRects().forEach(function(r){
+      var sel = (r.key === difficulty);
+      ctx.beginPath();
+      var rad = 6;
+      ctx.moveTo(r.x + rad, r.y);
+      ctx.lineTo(r.x + r.w - rad, r.y);
+      ctx.arcTo(r.x + r.w, r.y, r.x + r.w, r.y + rad, rad);
+      ctx.lineTo(r.x + r.w, r.y + r.h - rad);
+      ctx.arcTo(r.x + r.w, r.y + r.h, r.x + r.w - rad, r.y + r.h, rad);
+      ctx.lineTo(r.x + rad, r.y + r.h);
+      ctx.arcTo(r.x, r.y + r.h, r.x, r.y + r.h - rad, rad);
+      ctx.lineTo(r.x, r.y + rad);
+      ctx.arcTo(r.x, r.y, r.x + rad, r.y, rad);
+      ctx.closePath();
+      ctx.fillStyle = sel ? "#ffd21f" : "rgba(0,0,0,0.62)";
+      ctx.fill();
+      ctx.strokeStyle = sel ? "#ffd21f" : "rgba(255,255,255,0.75)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = sel ? "#000" : "#fff";
+      ctx.font = "bold 10px monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(DIFFICULTIES[r.key].label, r.x + r.w / 2, r.y + r.h / 2 + 0.5);
+    });
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+  }
   if(state.menuMode === "macro"){
     drawSpriteScaled("about", 60, 55, 200, 100);
     drawSpriteScaled("bestrecord", 30, 8, 200, 20);
@@ -1230,7 +1459,16 @@ function drawGame(){
     var frame = Math.floor(state.time * 10 + b.phase) % 6;
     drawWorldSprite("bird_" + b.dir + "_" + frame, b.x + b.jx, b.y + b.jy);
   });
-  drawWorldSprite(ufoImageName(t), state.ufo.x, state.ufo.y);
+  var ufoIm = img(ufoImageName(t));
+  if(imgReady(ufoIm)){
+    var ufoSc = ufoScale(state.ufo);
+    var ufoW = ufoIm.naturalWidth * ufoSc;
+    var ufoH = ufoIm.naturalHeight * ufoSc;
+    var bob = Math.sin(state.time * 1.7) * 2 * (0.5 + state.ufo.proximity);
+    ctx.drawImage(ufoIm,
+      state.ufo.x - ufoW / 2 - state.cam.x,
+      state.ufo.y - ufoH / 2 + bob - state.cam.y, ufoW, ufoH);
+  }
   var noiseFrame = Math.floor(state.time * 12) % 5;
   // Original sets noise semi-transparency coefficient 118/128 every frame.
   ctx.save();
@@ -1454,7 +1692,11 @@ window.__UFO__ = {
   updateGame: updateGame, draw: draw, fit: fit, toDesign: toDesign,
   menuButtonRect: menuButtonRect, buttons: MENU_BUTTONS,
   getVW: function(){ return VW; },
-  getBest: function(){ return bestRecord; }
+  getBest: function(){ return bestRecord; },
+  getDifficulty: function(){ return difficulty; },
+  setDifficulty: setDifficulty, difficulties: DIFFICULTIES,
+  difficultyRects: difficultyRects, updateUfo: updateUfo,
+  ufoCruiseSpeed: ufoCruiseSpeed, ufoScale: ufoScale
 };
 </script>
 </body>
