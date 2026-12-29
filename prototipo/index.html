@@ -1585,7 +1585,7 @@ function menuButtonRect(b){
   return { x: b.x, y: b.y, size: 32 };
 }
 /* VOLTAR pill (options/about), bottom-left, clear of the button row
-   (starts x=117) and of the version marker below it. */
+   (starts x=117). */
 function backRect(){
   return { x: 10, y: 200, w: 78, h: 24 };
 }
@@ -1602,17 +1602,12 @@ function drawMenu(){
   // exists in this prototype, in the menu or over gameplay; returning to
   // the main game is the invisible edge-swipe gesture (v11).
   drawSpriteScaled("tape", 10, -5.5, 300, 225);
-  // Discreet build marker (plus permission state once asked), so a
-  // stale cached copy is obvious at a glance.
+  // Difficulty label only -- no version marker.
   ctx.fillStyle = "rgba(255,255,255,0.75)";
   ctx.font = "9px monospace";
   ctx.textAlign = "left";
   ctx.textBaseline = "bottom";
-  var marker = VERSION + " \u00b7 " + DIFFICULTIES[difficulty].label;
-  if(gyro.permissionOrientation !== "unknown" ||
-     gyro.permissionMotion !== "unknown")
-    marker += " | " + gyroStatusText();
-  ctx.fillText(marker, 6, 237);
+  ctx.fillText(DIFFICULTIES[difficulty].label, 6, 237);
   ctx.textBaseline = "top";
   if(state.screen === "splash"){
     // Tap-to-enter screen over the tape: this first tap is what

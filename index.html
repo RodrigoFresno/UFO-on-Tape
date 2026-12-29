@@ -79,7 +79,9 @@
    (v7): DOM-button permission, deviceorientation primary,
    devicemotion fallback, landscape fullscreen, portrait rotated,
    drag fallback. */
-var VERSION = "v30 iOS";
+/* Internal build tag only — no version marker is drawn on any
+   screen anymore (his ask: tirar os avisos de versão). */
+var VERSION = "v31 iOS";
 /* v21 (his decision): the blue VHS warning screen is kept in
    standby — all its code (drawGate, gate buttons, enterAfterGate)
    is preserved below but switched OFF, so the game opens
@@ -796,6 +798,47 @@ function saveMenuMusicPos(){
   store.set(MENU_MUSIC_POS_KEY,
             JSON.stringify({ pos:pos, t:Date.now() }));
   return true;
+}
+function takeMenuMusicResumeOffset(duration){
+  if(!duration || !isFinite(duration) || duration<=0) return 0;
+  var raw = store.get(MENU_MUSIC_POS_KEY);
+  if(!raw) return 0;
+  store.remove(MENU_MUSIC_POS_KEY);   /* consumido, valha ou não */
+  try{
+    var data = JSON.parse(raw);
+    if(!data || typeof data.pos!=="number" ||
+       typeof data.t!=="number" ||
+       !isFinite(data.pos) || !isFinite(data.t)) return 0;
+    var age = Date.now() - data.t;
+    if(age<0) age = 0;
+    if(age>MENU_MUSIC_RESUME_MAX_AGE_MS) return 0;
+    var pos = (data.pos + age/1000) % duration;
+    return pos<0 ? pos+duration : pos;
+  }catch(e){ return 0; }
+}
+if(window.addEventListener){
+  /* sair da página com a música do menu tocando (indo pro
+     protótipo por qualquer caminho) grava onde ela estava;
+     sem música do menu tocando, não grava nem apaga nada */
+  window.addEventListener("pagehide", function(){
+    saveMenuMusicPos();
+  });
+  /* voltando do protótipo pelo bfcache (página restaurada,
+     sem recarregar): descarta o nó velho e retoma da posição
+     que o protótipo gravou; se o contexto estiver suspenso,
+     o próximo toque (audio.init no pointerdown) destrava e a
+     música segue da posição certa */
+  window.addEventListener("pageshow", function(e){
+    if(!e.persisted) return;
+    var sc = state.screen;
+    if(sc!=="menu" && sc!=="scores" &&
+       sc!=="settings" && sc!=="credits") return;
+    audio.stopLoop("menu_original");
+    if(audio.ctx && audio.ctx.state==="suspended"){
+      try{ audio.ctx.resume(); }catch(err){}
+    }
+    syncLoops();
+  });
 }
 
 /* ---- state ---- */
@@ -2776,10 +2819,6 @@ function drawGate(){
   } else {
     ctx.fillText("ATIVE O GIROSCÓPIO PARA MIRAR MOVENDO O IPHONE",VW/2,136);
   }
-  ctx.textAlign="left";
-  ctx.font="11px 'Courier New', monospace";
-  ctx.fillStyle="rgba(255,255,255,0.75)";
-  ctx.fillText(VERSION,26,H-24);
   ctx.restore();
   /* scanlines over everything, OSD included */
   ctx.save();
@@ -2857,22 +2896,9 @@ function drawMenuBase(margin){
   var dw=sw*s, dh=sh*s;
   ctx.drawImage(im,sx,sy,sw,sh,-m+(w-dw)/2,-m+(h-dh)*0.10,dw,dh);
 }
-function drawVersionMarker(){
-  ctx.save();
-  ctx.fillStyle="rgba(255,255,255,0.65)";
-  ctx.font="10px monospace"; ctx.textAlign="right"; ctx.textBaseline="top";
-  var marker=VERSION;
-  if(gyro.permissionOrientation!=="unknown"||gyro.permissionMotion!=="unknown")
-    marker+=" | "+gyroStatusText();
-  ctx.shadowColor="rgba(0,0,0,0.9)"; ctx.shadowBlur=3;
-  ctx.fillText(marker,VW-8,7);
-  ctx.restore();
-  ctx.textAlign="left";
-}
 function drawMenu(){
   drawMenuBase(6);
   drawMenuButtons();
-  drawVersionMarker();
   drawFlickerOverlay(state.time);
 }
 /* v28 tap-to-start: the menu photo itself, minimal — one
@@ -2897,7 +2923,6 @@ function drawStart(){
     ctx.fillText(label,VW/2,267);
   }
   ctx.restore();
-  drawVersionMarker();
   drawFlickerOverlay(state.time);
 }
 function drawLoading(){
@@ -2984,7 +3009,6 @@ function drawSettings(){
     condText("DIGITAL",VW-22,22,25,NAVY,"right",1);
     condText("VIDEO CAMERA",VW-22,42,13,NAVY,"right",2);
   }
-  condText(VERSION,46,20,11,"rgba(22,50,79,0.55)","left",1);
   /* sound / voice icons printed on the body's round buttons */
   function roundBtn(c,on,drawIcon){
     ctx.save();
