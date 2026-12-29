@@ -35,13 +35,18 @@
   #gateGyro[disabled]{opacity:.7}
   #gateDrag{background:rgba(0,0,60,.35);color:#fff;border:2px solid rgba(255,255,255,.85)}
   #gateDrag:active{background:#fff;color:#0000aa}
+  /* v28: real DOM button laid exactly over the red SETTINGS
+     back circle (the canvas draws it, this receives the tap),
+     so leaving SETTINGS works on iOS every time */
+  #settingsBackBtn{position:fixed;z-index:11;display:none;margin:0;padding:0;background:transparent;border:0;border-radius:50%;cursor:pointer;touch-action:none;-webkit-tap-highlight-color:transparent}
   .sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 </style>
 </head>
 <body>
 <h1 class="sr-only">UFO on Tape</h1>
-<p class="sr-only">Film the UFO for as long as you can: tap PLAY and aim the phone to keep the UFO in frame. Turn the gyroscope on in SETTINGS to aim by moving the phone, or drag to aim.</p>
+<p class="sr-only">Tap anywhere to start. Film the UFO for as long as you can: tap PLAY and aim the phone to keep the UFO in frame. Turn the gyroscope on in SETTINGS to aim by moving the phone, or drag to aim.</p>
 <canvas id="game" width="480" height="320" aria-label="UFO on Tape"></canvas>
+<button id="settingsBackBtn" type="button" aria-label="Voltar ao menu" title="Voltar"></button>
 <button id="gyroBtn" type="button" aria-label="Ativar giroscópio" title="Ativar giroscópio"><span class="gyroDot"></span><span id="gyroBtnLabel">GIRO</span></button>
 <button id="gateGyro" class="gateBtn" type="button">ATIVAR GIROSCÓPIO</button>
 <button id="gateDrag" class="gateBtn" type="button">JOGAR ARRASTANDO</button>
@@ -74,7 +79,7 @@
    (v7): DOM-button permission, deviceorientation primary,
    devicemotion fallback, landscape fullscreen, portrait rotated,
    drag fallback. */
-var VERSION = "v27 iOS";
+var VERSION = "v28 iOS";
 /* v21 (his decision): the blue VHS warning screen is kept in
    standby — all its code (drawGate, gate buttons, enterAfterGate)
    is preserved below but switched OFF, so the game opens
@@ -95,6 +100,8 @@ var gyroBtnSig = "";
 var gateGyroBtn = document.getElementById("gateGyro");
 var gateDragBtn = document.getElementById("gateDrag");
 var gateBtnSig = "";
+var settingsBackBtn = document.getElementById("settingsBackBtn");
+var settingsBackSig = "";
 
 function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
 function rand(n){ return Math.floor(Math.random()*n); }
@@ -296,7 +303,15 @@ var audio = {
     this.decoding = true;
     var self = this, pending = SND_NAMES.length;
     SND_NAMES.forEach(function(name){
-      sndBuf(name)
+      /* v28: the menu track's bytes are fetched before the
+         opening tap (see menuPreload below), so on that tap
+         only the decode stands between him and the music */
+      var bytes = (name==="menu_original" && self.menuPreload)
+        ? self.menuPreload.then(function(b){
+            return b || sndBuf(name);
+          })
+        : sndBuf(name);
+      bytes
       .then(function(buf){
         return new Promise(function(res,rej){
           self.ctx.decodeAudioData(buf, res, rej);
@@ -660,6 +675,11 @@ var audio = {
     }catch(e){ return false; }
   }
 };
+/* v28: fetch the menu music's bytes right away, while the
+   tap-to-start screen is up — downloading needs no gesture,
+   only playing does, so the opening tap decodes and the
+   music starts with the menu, not a beat after it. */
+audio.menuPreload = sndBuf("menu_original").catch(function(){ return null; });
 /* v15 music arbiter, corrected in v16 per Rodrigo: exactly
    one loop per screen, decided in one place and re-asserted
    every frame (see frame()), so no path — PLAY, losing,
@@ -682,6 +702,9 @@ function desiredLoop(){
      alone plays UFO_2. Gameplay has only the car loop,
      power-on glitch/loading/power-off none. syncLoops kills
      every other loop, so the two musics never play together. */
+  /* v28: "start" wants no loop — nothing can sound before
+     the opening tap anyway; that tap moves to the menu and
+     this same arbiter starts menu_original there */
   if(sc==="menu"||sc==="scores"||sc==="settings"||sc==="credits")
     return { name:"menu_original", gain:0.52 };
   if(sc==="gameover")
@@ -699,7 +722,12 @@ function syncLoops(){
 
 /* ---- state ---- */
 var state = {
-  screen:(BLUE_GATE_ENABLED?"gate":"menu"),  // v21: straight to the menu; gate/intro in standby
+  /* v28: opens on the minimal tap-to-start screen — iOS only
+     unlocks sound inside a tap, so that one tap anywhere
+     starts the audio and lands on the menu already with the
+     menu music playing (no silent menu waiting for a touch).
+     The blue gate/intro stay in standby. */
+  screen:(BLUE_GATE_ENABLED?"gate":"start"),
   gateDenied:false, gateRequesting:false,
   time:0, introT:0, loadT:0, flashT:0, powerT:0,
   finalTime:0, newRecord:false,
@@ -1633,9 +1661,43 @@ function inCircle(p,c,pad){
   var dx=p.x-c.cx, dy=p.y-c.cy, r=c.r+(pad||0);
   return dx*dx+dy*dy<=r*r;
 }
+/* v28: the red back circle is also a real DOM button laid
+   exactly over its drawn hit target (r 17 drawn, 35 hit),
+   repositioned every frame like the gate buttons, so the
+   tap lands on iOS even if the canvas misses it. The canvas
+   hit test in handleTap stays as the fallback, and the
+   edge-swipe back is untouched. */
+function syncSettingsBackButton(){
+  if(!settingsBackBtn) return;
+  computeLayout();
+  if(state.screen!=="settings"){
+    if(settingsBackBtn.style.display!=="none"){
+      settingsBackBtn.style.display="none";
+      settingsBackSig="hidden";
+    }
+    return;
+  }
+  var bk=settingsLayout().back, hit=bk.r+18;
+  var sig=[view.rotated,view.scale,view.offX,view.offY,VW,
+           bk.cx,bk.cy,hit].join("|");
+  if(sig===settingsBackSig) return;
+  settingsBackSig=sig;
+  placeDomButton(settingsBackBtn,
+    { x:bk.cx-hit, y:bk.cy-hit, w:hit*2, h:hit*2 });
+}
+if(settingsBackBtn) settingsBackBtn.addEventListener("click", function(e){
+  e.preventDefault(); e.stopPropagation();
+  if(state.screen!=="settings") return;
+  audio.init();
+  toMenu();
+});
 function handleTap(p, opts){
   var s = state.screen;
   if(s==="gate") return;   /* DOM buttons only */
+  /* v28: tap-to-start — ANY tap anywhere (no button to hunt)
+     unlocks the audio inside the gesture and enters the
+     menu, where syncLoops starts the menu music at once */
+  if(s==="start"){ audio.init(); toMenu(); return; }
   if(s==="intro"){ toMenu(); return; }
   if(s==="menu"){
     for(var i=0;i<MENU_BUTTONS.length;i++){
@@ -1734,6 +1796,11 @@ canvas.addEventListener("pointerdown", function(e){
      the edge zone still lands as a tap on release. */
   pointer.edge = (state.screen==="settings" && p.x<=36) ? -1
     : (state.screen==="settings" && p.x>=VW-36) ? 1 : 0;
+  /* v28: a tap on the red back button is judged before the
+     edge-swipe capture, so the swipe zone can never swallow
+     it (the DOM overlay normally takes this tap first) */
+  if(state.screen==="settings" &&
+     inCircle(p,settingsRects().back,18)) pointer.edge=0;
   if(warningTap){ retryGyroPermission({sensorPermissionRequested:true}); return; }
   if(pointer.edge) return;
   if(state.screen!=="game" && state.screen!=="loading" && state.screen!=="flash")
@@ -1759,6 +1826,14 @@ canvas.addEventListener("pointermove", function(e){
       pointer.edge=0; pointer.edgeDone=true;
       toMenu();
     }
+    return;
+  }
+  if(state.screen==="settings"){
+    /* v28: track drift so a release landing on the back
+       button still counts as its tap (see pointerEnd) */
+    var sp=toDesign(e);
+    pointer.moved=Math.abs(sp.x-pointer.startX)+
+                  Math.abs(sp.y-pointer.startY);
     return;
   }
   if(state.screen!=="game") return;
@@ -1795,6 +1870,17 @@ function pointerEnd(e){
     return;
   }
   pointer.edge=0;
+  /* v28: finger came down just off the red back button but
+     lifted on it — that is still a tap on voltar (the down
+     point must already be near the button, so sliding off
+     the GYROSCOPE pill never triggers it) */
+  if(state.screen==="settings" && pointer.moved<=24){
+    var bkR=settingsRects().back;
+    if(inCircle(toDesign(e),bkR,18) &&
+       inCircle({x:pointer.startX,y:pointer.startY},bkR,42)){
+      toMenu(); return;
+    }
+  }
   if(state.screen==="game" && pointer.moved<=2){
     var p=toDesign(e);
     if(p.x>=VW-110 && p.y>=H-52){   /* tap counter = back to menu */
@@ -1807,6 +1893,10 @@ canvas.addEventListener("pointercancel", function(){
   pointer.down=false; pointer.warningTap=false; pointer.edge=0;
 });
 if(window.addEventListener) window.addEventListener("keydown", function(e){
+  if(state.screen==="start" &&
+     (e.key==="Enter" || e.key===" " || e.key==="Spacebar")){
+    audio.init(); toMenu(); return;
+  }
   if(e.key==="Escape" && state.screen==="game"){
     state.finalTime=state.elapsed; saveRecord(); toMenu();
   }
@@ -2673,6 +2763,31 @@ function drawVersionMarker(){
 function drawMenu(){
   drawMenuBase(6);
   drawMenuButtons();
+  drawVersionMarker();
+  drawFlickerOverlay(state.time);
+}
+/* v28 tap-to-start: the menu photo itself, minimal — one
+   blinking VHS line, no button to hunt; the whole screen is
+   the tap that unlocks the audio and enters the menu with
+   its music already playing. */
+function drawStart(){
+  drawMenuBase(6);
+  ctx.fillStyle="rgba(0,0,0,0.28)";
+  ctx.fillRect(-6,-6,VW+12,H+12);
+  var blink = (state.time%1.6)<1.05;
+  ctx.save();
+  ctx.textAlign="center"; ctx.textBaseline="middle";
+  if(blink){
+    ctx.font="bold 21px 'Courier New', monospace";
+    var label="▶ TOQUE PARA COMEÇAR";
+    var tw=ctx.measureText(label).width;
+    ctx.fillStyle="rgba(0,0,0,0.55)";
+    ctx.fillRect(VW/2-tw/2-18,246,tw+36,40);
+    ctx.fillStyle="#fff";
+    ctx.shadowColor="rgba(0,0,0,0.9)"; ctx.shadowBlur=4;
+    ctx.fillText(label,VW/2,267);
+  }
+  ctx.restore();
   drawVersionMarker();
   drawFlickerOverlay(state.time);
 }
@@ -3769,6 +3884,7 @@ function draw(){
   computeLayout();
   syncGyroButton();
   syncGateButtons();
+  syncSettingsBackButton();
   var s=view.scale*view.dpr;
   ctx.setTransform(1,0,0,1,0,0);
   ctx.fillStyle="#000";
@@ -3781,6 +3897,7 @@ function draw(){
   }
   var sc=state.screen;
   if(sc==="gate") drawGate();
+  else if(sc==="start") drawStart();
   else if(sc==="intro") drawIntro();
   else if(sc==="menu") drawMenu();
   else if(sc==="poweron") drawPowerOn();
@@ -3856,6 +3973,7 @@ function fit(){
   canvas.style.height=winH+"px";
   syncGyroButton();
   syncGateButtons();
+  syncSettingsBackButton();
   if(VW!==oldVW){
     var shift=(oldVW-VW)/2;
     state.cam.x=clampCamX(state.cam.x+shift);
@@ -3903,6 +4021,8 @@ window.__UFOIOS__={
   pointer:pointer, edgeSwipeInward:edgeSwipeInward,
   gateRects:gateRects, enterAfterGate:enterAfterGate,
   syncGateButtons:syncGateButtons, drawGate:drawGate,
+  drawStart:drawStart, settingsBackBtn:settingsBackBtn,
+  syncSettingsBackButton:syncSettingsBackButton,
   drawSettings:drawSettings, drawMenu:drawMenu,
   drawGameOver:drawGameOver, flickerDrop:flickerDrop,
   menuOx:menuOx, applySoundSetting:applySoundSetting,

@@ -52,7 +52,7 @@
 var IMG = window.__IMG__||{};
 var SND = window.__SND__||{};
 
-var VERSION = "v12 giro";
+var VERSION = "v13 giro";
 var W = 320, H = 240;   // original logical frame; VW widens it for landscape
 var VW = 320;           // visible logical width (>= W), height stays H
 var CAM_MIN_X = 2, CAM_MAX_X = 3758, CAM_MIN_Y = 0, CAM_MAX_Y = 2484;
@@ -199,11 +199,15 @@ var audio = {
       for(var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       self.ctx.decodeAudioData(bytes.buffer.slice(0), function(buf){
         self.buffers[name] = buf;
+        // Start the current screen's loop as soon as ITS buffer is
+        // ready -- the menu music (UFO_2) must not wait for every
+        // ambient sound to decode after the first tap.
+        syncLoops();
         if(--pending === 0){ self.ready = true; syncLoops(); }
       }, function(){ if(--pending === 0){ self.ready = true; syncLoops(); } });
     });
   },
-  play: function(name, gain, loop){
+  play: function(name, gain, loop, offset){
     if(!this.ctx || !this.buffers[name]) return null;
     try {
       var src = this.ctx.createBufferSource();
@@ -212,14 +216,32 @@ var audio = {
       var g = this.ctx.createGain();
       g.gain.value = gain;
       src.connect(g); g.connect(this.master);
-      src.start(0);
-      return { src: src, gain: g };
+      src.start(0, offset || 0);
+      return { src: src, gain: g, offset: offset || 0,
+               startedAt: this.ctx.currentTime, paused: false };
     } catch(e){ return null; }
   },
   startLoop: function(name, gain){
-    if(this.loops[name]) return;
-    var node = this.play(name, gain, true);
+    var existing = this.loops[name];
+    // Already playing: leave it alone -- navigating menu/options must
+    // never cut or restart the music. Paused: resume where it stopped.
+    if(existing && !existing.paused) return;
+    var node = this.play(name, gain, true, existing ? existing.offset : 0);
     if(node) this.loops[name] = node;
+  },
+  pauseLoop: function(name){
+    var node = this.loops[name];
+    if(!node || node.paused) return;
+    var buf = this.buffers[name];
+    if(buf && buf.duration > 0 && this.ctx)
+      node.offset = ((node.offset || 0) +
+                     (this.ctx.currentTime - node.startedAt)) % buf.duration;
+    try { node.src.stop(0); } catch(e){}
+    node.src = null; node.paused = true;
+  },
+  pauseAllLoops: function(){
+    var self = this;
+    Object.keys(this.loops).forEach(function(n){ self.pauseLoop(n); });
   },
   stopLoop: function(name){
     var node = this.loops[name];
@@ -238,15 +260,22 @@ var audio = {
     }
   }
 };
+/* The prototype menu plays UFO_2 -- the same music as the main
+   game's Try Again screen -- continuously: it starts on the tap
+   that leaves the splash screen, keeps playing through menu /
+   options / about without cutting or restarting, pauses (keeping
+   its position) during gameplay and on eject, and resumes where
+   it left off back in the menu. Splash stays silent until tapped:
+   browsers only unlock audio from that first gesture. */
 function syncLoops(){
-  if(state.screen === "menu"){ audio.stopLoop("car"); audio.startLoop("UFO_2", 0.9); }
-  else if(state.screen === "game"){ audio.stopLoop("UFO_2"); audio.startLoop("car", 0.45); }
-  else { audio.stopAllLoops(); }
+  if(state.screen === "menu"){ audio.pauseLoop("car"); audio.startLoop("UFO_2", 0.9); }
+  else if(state.screen === "game"){ audio.pauseLoop("UFO_2"); audio.startLoop("car", 0.45); }
+  else if(state.screen === "ejected"){ audio.pauseAllLoops(); }
 }
 
 /* ---- state ---- */
 var state = {
-  screen: "menu",          // menu | game | ejected
+  screen: "splash",        // splash | menu | game | ejected
   menuMode: "normal",      // normal | options | macro
   time: 0,                 // global clock for animations
   // game
@@ -324,6 +353,18 @@ function toMenu(){
   state.screen = "menu";
   state.menuMode = "normal";
   syncLoops();
+}
+/* Splash tap: the one gesture that unlocks audio. It only enters
+   the menu (starting UFO_2) -- it never falls through to a menu
+   button, so the first tap cannot accidentally start the game. */
+function enterFromSplash(){
+  if(state.screen !== "splash") return false;
+  audio.init();
+  state.screen = "menu";
+  state.menuMode = "normal";
+  syncLoops();
+  syncGyroButton();
+  return true;
 }
 function saveRecord(){
   if(state.elapsed > bestRecord){
@@ -783,6 +824,7 @@ if(gyroBtn) gyroBtn.addEventListener("click", function(e){
   e.preventDefault();
   e.stopPropagation();
   audio.init();
+  syncLoops();
   if(state.screen === "game")
     retryGyroPermission({ sensorPermissionRequested: true });
   syncGyroButton();
@@ -846,6 +888,16 @@ function isPlayTap(p){
          p.y >= r.y - 6 && p.y <= r.y + r.size + 6;
 }
 function menuTap(p, opts){
+  // Explicit VOLTAR in options/about: always returns to the menu.
+  if(state.menuMode === "options" || state.menuMode === "macro"){
+    var br = backRect();
+    if(p.x >= br.x - 6 && p.x <= br.x + br.w + 6 &&
+       p.y >= br.y - 6 && p.y <= br.y + br.h + 6){
+      state.menuMode = "normal";
+      syncLoops();
+      return;
+    }
+  }
   if(state.menuMode === "options"){
     var rects = difficultyRects();
     for(var d = 0; d < rects.length; d++){
@@ -853,6 +905,7 @@ function menuTap(p, opts){
       if(p.x >= dr.x - 4 && p.x <= dr.x + dr.w + 4 &&
          p.y >= dr.y - 4 && p.y <= dr.y + dr.h + 4){
         setDifficulty(dr.key);
+        syncLoops();
         return;
       }
     }
@@ -867,20 +920,26 @@ function menuTap(p, opts){
       if(b.name === "play"){ requestGyroAndStart(opts); }
       else if(b.name === "options"){
         state.menuMode = (state.menuMode === "options") ? "normal" : "options";
+        syncLoops();
       } else if(b.name === "macro"){
         state.menuMode = (state.menuMode === "macro") ? "normal" : "macro";
+        syncLoops();
       } else if(b.name === "fullscreen"){
         try {
           if(document.fullscreenElement) document.exitFullscreen();
           else enterLandscapeFullscreen();
         } catch(err){}
+        syncLoops();
       } else if(b.name === "eject"){
         state.screen = "ejected";
-        audio.stopAllLoops();
+        syncLoops();
       }
       return;
     }
   }
+  // Tap anywhere else in the menu: make sure the music is playing
+  // (startLoop is a no-op while it already is, so no restart).
+  syncLoops();
 }
 canvas.addEventListener("pointerdown", function(e){
   e.preventDefault();
@@ -895,8 +954,10 @@ canvas.addEventListener("pointerdown", function(e){
   pointer.down = true; pointer.x = p.x; pointer.y = p.y;
   pointer.startX = p.x; pointer.startY = p.y; pointer.moved = 0;
   pointer.warningTap = false;
+  if(state.screen === "splash"){ enterFromSplash(); return; }
   if(state.screen === "menu") menuTap(p, { sensorPermissionRequested: playTap });
   else if(state.screen === "ejected"){ toMenu(); }
+  else if(state.screen === "game") syncLoops();
 });
 canvas.addEventListener("pointermove", function(e){
   if(!pointer.down || pointer.warningTap || state.screen !== "game") return;
@@ -935,7 +996,12 @@ canvas.addEventListener("pointercancel", function(){
   pointer.down = false; pointer.warningTap = false;
 });
 if(window.addEventListener) window.addEventListener("keydown", function(e){
+  if(state.screen === "splash" && (e.key === "Enter" || e.key === " ")){
+    enterFromSplash(); return;
+  }
   if(e.key === "Escape" && state.screen === "game"){ saveRecord(); toMenu(); }
+  else if(e.key === "Escape" && state.screen === "menu" &&
+          state.menuMode !== "normal"){ state.menuMode = "normal"; syncLoops(); }
 });
 
 /* ---- edge-swipe back to the main game ("../") ----
@@ -1362,6 +1428,11 @@ function drawNoise(name){
 function menuButtonRect(b){
   return { x: b.x, y: b.y, size: 32 };
 }
+/* VOLTAR pill (options/about), bottom-left, clear of the button row
+   (starts x=117) and of the version marker below it. */
+function backRect(){
+  return { x: 10, y: 200, w: 78, h: 24 };
+}
 function drawSpriteScaled(name, x, y, w, h){
   var im = img(name);
   if(imgReady(im)) ctx.drawImage(im, x, y, w, h);
@@ -1387,6 +1458,39 @@ function drawMenu(){
     marker += " | " + gyroStatusText();
   ctx.fillText(marker, 6, 237);
   ctx.textBaseline = "top";
+  if(state.screen === "splash"){
+    // Tap-to-enter screen over the tape: this first tap is what
+    // unlocks audio and starts the menu music.
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    ctx.fillRect(0, 0, W, H);
+    var pw = 196, ph = 36, px = (W - pw) / 2, py = 102, rad = 18;
+    ctx.beginPath();
+    ctx.moveTo(px + rad, py);
+    ctx.lineTo(px + pw - rad, py);
+    ctx.arcTo(px + pw, py, px + pw, py + rad, rad);
+    ctx.lineTo(px + pw, py + ph - rad);
+    ctx.arcTo(px + pw, py + ph, px + pw - rad, py + ph, rad);
+    ctx.lineTo(px + rad, py + ph);
+    ctx.arcTo(px, py + ph, px, py + ph - rad, rad);
+    ctx.lineTo(px, py + rad);
+    ctx.arcTo(px, py, px + rad, py, rad);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(0,0,0,0.78)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,210,31,0.9)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.globalAlpha = 0.72 + 0.28 * Math.sin(state.time * 3.2);
+    ctx.fillStyle = "#ffd21f";
+    ctx.font = "bold 15px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("TOQUE PARA ENTRAR", W / 2, py + ph / 2 + 0.5);
+    ctx.globalAlpha = 1;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    return;
+  }
   if(state.screen === "ejected") return;
   if(state.menuMode === "options"){
     drawSpriteScaled("switch", 60, 98, 200, 32);
@@ -1432,6 +1536,32 @@ function drawMenu(){
     ctx.font = "bold 11px monospace";
     ctx.textBaseline = "top";
     ctx.fillText(fmtTime(bestRecord), 172, 10);
+  }
+  if(state.menuMode === "options" || state.menuMode === "macro"){
+    var br = backRect(), brad = br.h / 2;
+    ctx.beginPath();
+    ctx.moveTo(br.x + brad, br.y);
+    ctx.lineTo(br.x + br.w - brad, br.y);
+    ctx.arcTo(br.x + br.w, br.y, br.x + br.w, br.y + brad, brad);
+    ctx.lineTo(br.x + br.w, br.y + br.h - brad);
+    ctx.arcTo(br.x + br.w, br.y + br.h, br.x + br.w - brad, br.y + br.h, brad);
+    ctx.lineTo(br.x + brad, br.y + br.h);
+    ctx.arcTo(br.x, br.y + br.h, br.x, br.y + br.h - brad, brad);
+    ctx.lineTo(br.x, br.y + brad);
+    ctx.arcTo(br.x, br.y, br.x + brad, br.y, brad);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(0,0,0,0.72)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,210,31,0.9)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = "#ffd21f";
+    ctx.font = "bold 11px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("< VOLTAR", br.x + br.w / 2, br.y + br.h / 2 + 0.5);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
   }
   MENU_BUTTONS.forEach(function(b){
     if(b.modes.indexOf(state.menuMode) < 0) return;
@@ -1664,6 +1794,18 @@ function fit(){
   }
 }
 if(window.addEventListener){
+  // Coming back from the main game (or another tab): if this page
+  // was restored from the back/forward cache, the audio context is
+  // usually just suspended -- resume it and the menu music with it,
+  // no extra tap needed. A fresh load still lands on the splash,
+  // whose tap starts the music.
+  window.addEventListener("pageshow", function(){
+    if(audio.ctx){ audio.init(); syncLoops(); }
+  });
+  if(document.addEventListener)
+    document.addEventListener("visibilitychange", function(){
+      if(!document.hidden && audio.ctx){ audio.init(); syncLoops(); }
+    });
   window.addEventListener("resize", fit);
   window.addEventListener("orientationchange", function(){ setTimeout(fit, 50); });
   if(window.visualViewport) window.visualViewport.addEventListener("resize", fit);
@@ -1675,6 +1817,7 @@ requestAnimationFrame(frame);
 window.__UFO__ = {
   state: state, gyro: gyro, audio: audio, view: view,
   startGame: startGame, toMenu: toMenu, menuTap: menuTap,
+  enterFromSplash: enterFromSplash, backRect: backRect, syncLoops: syncLoops,
   onOrientation: onOrientation, onMotion: onMotion,
   requestSensorPermissions: requestSensorPermissions,
   retryGyroPermission: retryGyroPermission,
