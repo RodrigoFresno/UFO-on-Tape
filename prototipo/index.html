@@ -52,7 +52,7 @@
 var IMG = window.__IMG__||{};
 var SND = window.__SND__||{};
 
-var VERSION = "v13 giro";
+var VERSION = "v14 giro";
 var W = 320, H = 240;   // original logical frame; VW widens it for landscape
 var VW = 320;           // visible logical width (>= W), height stays H
 var CAM_MIN_X = 2, CAM_MAX_X = 3758, CAM_MIN_Y = 0, CAM_MAX_Y = 2484;
@@ -176,8 +176,27 @@ function imgReady(im){ return im && im.complete && im.naturalWidth > 0; }
 var audio = {
   ctx: null, master: null, buffers: {}, decoding: false, ready: false,
   loops: {}, ambient: 0,
+  resumeCtx: function(){
+    // iOS also parks the context in "interrupted" (call, Siri,
+    // backgrounding): resume from ANY non-running state, or the
+    // music stays silently dead and no tap ever brings it back.
+    if(this.ctx && this.ctx.state !== "running"){
+      try {
+        var p = this.ctx.resume();
+        if(p && p.catch) p.catch(function(){});
+      } catch(e){}
+    }
+  },
   init: function(){
-    if(this.ctx){ if(this.ctx.state === "suspended") this.ctx.resume(); return; }
+    if(this.ctx){
+      this.resumeCtx();
+      // A decode that failed once must not kill the music for the
+      // whole session: retry whatever buffers are still missing.
+      if(!this.decoding &&
+         Object.keys(SND).some(function(n){ return !audio.buffers[n]; }))
+        this.decodeAll();
+      return;
+    }
     var AC = window.AudioContext || window.webkitAudioContext;
     if(!AC) return;
     try {
@@ -185,26 +204,44 @@ var audio = {
       this.master = this.ctx.createGain();
       this.master.gain.value = 1;
       this.master.connect(this.ctx.destination);
-      if(this.ctx.state === "suspended") this.ctx.resume();
+      this.resumeCtx();
       this.decodeAll();
     } catch(e){ this.ctx = null; }
   },
   decodeAll: function(){
     if(this.decoding || !this.ctx) return;
+    var self = this;
+    // Only what is still missing, so a later tap can retry a
+    // buffer whose first decode failed instead of silence forever.
+    var names = Object.keys(SND).filter(function(n){
+      return !self.buffers[n];
+    });
+    if(!names.length){ this.ready = true; return; }
     this.decoding = true;
-    var self = this, names = Object.keys(SND), pending = names.length;
+    var pending = names.length;
+    function done(){
+      if(--pending === 0){
+        self.decoding = false;
+        self.ready = names.every(function(n){ return !!self.buffers[n]; });
+        syncLoops();
+      }
+    }
     names.forEach(function(name){
-      var b64 = SND[name].split(",")[1] || "";
-      var bin = atob(b64), bytes = new Uint8Array(bin.length);
-      for(var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      var bytes;
+      try {
+        var b64 = SND[name].split(",")[1] || "";
+        var bin = atob(b64);
+        bytes = new Uint8Array(bin.length);
+        for(var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      } catch(e){ done(); return; }
       self.ctx.decodeAudioData(bytes.buffer.slice(0), function(buf){
         self.buffers[name] = buf;
         // Start the current screen's loop as soon as ITS buffer is
         // ready -- the menu music (UFO_2) must not wait for every
         // ambient sound to decode after the first tap.
         syncLoops();
-        if(--pending === 0){ self.ready = true; syncLoops(); }
-      }, function(){ if(--pending === 0){ self.ready = true; syncLoops(); } });
+        done();
+      }, function(){ done(); });
     });
   },
   play: function(name, gain, loop, offset){
@@ -229,6 +266,21 @@ var audio = {
     var node = this.play(name, gain, true, existing ? existing.offset : 0);
     if(node) this.loops[name] = node;
   },
+  killNode: function(node){
+    /* Mute + disconnect BEFORE stop(): on iOS a looped
+       BufferSource stop() can land late (or be swallowed while
+       the context is resuming), which is how this menu music
+       kept playing over the game after PLAY. Cutting the gain
+       node out of the graph silences it in the same instant --
+       the same fix the main game already carries. */
+    if(!node) return;
+    try { node.gain.gain.value = 0; } catch(e){}
+    try { node.gain.disconnect(); } catch(e){}
+    if(node.src){
+      try { node.src.disconnect(); } catch(e){}
+      try { node.src.stop(0); } catch(e){}
+    }
+  },
   pauseLoop: function(name){
     var node = this.loops[name];
     if(!node || node.paused) return;
@@ -236,7 +288,7 @@ var audio = {
     if(buf && buf.duration > 0 && this.ctx)
       node.offset = ((node.offset || 0) +
                      (this.ctx.currentTime - node.startedAt)) % buf.duration;
-    try { node.src.stop(0); } catch(e){}
+    this.killNode(node);
     node.src = null; node.paused = true;
   },
   pauseAllLoops: function(){
@@ -245,7 +297,7 @@ var audio = {
   },
   stopLoop: function(name){
     var node = this.loops[name];
-    if(node){ try { node.src.stop(0); } catch(e){} delete this.loops[name]; }
+    if(node){ this.killNode(node); delete this.loops[name]; }
   },
   stopAllLoops: function(){
     var self = this;
@@ -1073,6 +1125,7 @@ if(window.addEventListener){
                              edgeSwipe.logicalW, edgeSwipe.scale,
                              edgeSwipe.rotated)){
       edgeSwipe.fired = true;
+      audio.pauseAllLoops();  // never leak music over the main game
       window.location.href = "../";
     }
   }, true);
@@ -1802,9 +1855,17 @@ if(window.addEventListener){
   window.addEventListener("pageshow", function(){
     if(audio.ctx){ audio.init(); syncLoops(); }
   });
+  /* Leaving (edge-swipe back to the main game, app switch):
+     pause every loop keeping its position, so this page's music
+     never leaks over the main game or keeps playing in the
+     background. Coming back, pageshow/visibility resume it. */
+  window.addEventListener("pagehide", function(){
+    audio.pauseAllLoops();
+  });
   if(document.addEventListener)
     document.addEventListener("visibilitychange", function(){
-      if(!document.hidden && audio.ctx){ audio.init(); syncLoops(); }
+      if(document.hidden) audio.pauseAllLoops();
+      else if(audio.ctx){ audio.init(); syncLoops(); }
     });
   window.addEventListener("resize", fit);
   window.addEventListener("orientationchange", function(){ setTimeout(fit, 50); });
