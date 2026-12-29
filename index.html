@@ -35,10 +35,27 @@
   #gateGyro[disabled]{opacity:.7}
   #gateDrag{background:rgba(0,0,60,.35);color:#fff;border:2px solid rgba(255,255,255,.85)}
   #gateDrag:active{background:#fff;color:#0000aa}
-  /* v28: real DOM button laid exactly over the red SETTINGS
-     back circle (the canvas draws it, this receives the tap),
-     so leaving SETTINGS works on iOS every time */
-  #settingsBackBtn{position:fixed;z-index:11;display:none;margin:0;padding:0;background:transparent;border:0;border-radius:50%;cursor:pointer;touch-action:none;-webkit-tap-highlight-color:transparent}
+  /* v32: the SETTINGS back button IS a real DOM button,
+     disguised as the camcorder's own red physical button:
+     a generous invisible hit circle (much bigger than the
+     drawn button) with the domed red button rendered inside
+     it — bezel groove, specular highlight, contact shadow,
+     pressed-in travel on :active. It fires on pointerdown
+     (and click as fallback), so leaving SETTINGS works on
+     iPhone every time; the canvas only draws the recessed
+     socket it sits in. */
+  #settingsBackBtn{position:fixed;z-index:12;display:none;align-items:center;justify-content:center;margin:0;padding:0;background:transparent;border:0;border-radius:50%;cursor:pointer;touch-action:none;-webkit-tap-highlight-color:transparent}
+  /* the red button itself is a photographic part drawn on the
+     canvas (settings-controls sprite); this DOM button is its
+     generous invisible hit circle */
+  #settingsBackBtn .backDome{display:none}
+  /* v32: invisible DOM hit buttons over the canvas controls
+     whose tap must ask iOS for motion permission (GYROSCOPE
+     pill, A, PLAY, SETTINGS, Try Again): iOS only reliably
+     shows that prompt from a click on a DOM element. The
+     canvas draws the physical control underneath exactly
+     where these sit; pressed feedback is drawn on canvas. */
+  .hitBtn{position:fixed;z-index:11;display:none;margin:0;padding:0;background:transparent;border:0;cursor:pointer;touch-action:none;-webkit-tap-highlight-color:transparent}
   .sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 </style>
 </head>
@@ -46,7 +63,12 @@
 <h1 class="sr-only">UFO on Tape</h1>
 <p class="sr-only">Tap anywhere to start. Film the UFO for as long as you can: tap PLAY and aim the phone to keep the UFO in frame. Turn the gyroscope on in SETTINGS to aim by moving the phone, or drag to aim.</p>
 <canvas id="game" width="480" height="320" aria-label="UFO on Tape"></canvas>
-<button id="settingsBackBtn" type="button" aria-label="Voltar ao menu" title="Voltar"></button>
+<button id="settingsBackBtn" type="button" aria-label="Voltar ao menu" title="Voltar"><span class="backDome"></span></button>
+<button id="settingsGyroBtn" class="hitBtn" type="button" aria-label="Ligar ou desligar o giroscópio"></button>
+<button id="settingsModeABtn" class="hitBtn" type="button" aria-label="Modo A: giroscópio"></button>
+<button id="menuPlayBtn" class="hitBtn" type="button" aria-label="PLAY"></button>
+<button id="menuSettingsBtn" class="hitBtn" type="button" aria-label="SETTINGS"></button>
+<button id="tryAgainBtn" class="hitBtn" type="button" aria-label="Try Again"></button>
 <button id="gyroBtn" type="button" aria-label="Ativar giroscópio" title="Ativar giroscópio"><span class="gyroDot"></span><span id="gyroBtnLabel">GIRO</span></button>
 <button id="gateGyro" class="gateBtn" type="button">ATIVAR GIROSCÓPIO</button>
 <button id="gateDrag" class="gateBtn" type="button">JOGAR ARRASTANDO</button>
@@ -62,6 +84,7 @@
 <script src="ios-img-9.js"></script>
 <script src="ios-img-10.js"></script>
 <script src="ios-img-11.js"></script>
+<script src="ios-img-12.js"></script>
 <script src="ios-snd-0.js"></script>
 <script src="ios-snd-1.js"></script>
 <script src="ios-snd-2.js"></script>
@@ -81,7 +104,7 @@
    drag fallback. */
 /* Internal build tag only — no version marker is drawn on any
    screen anymore (his ask: tirar os avisos de versão). */
-var VERSION = "v31 iOS";
+var VERSION = "v32 iOS";
 /* v21 (his decision): the blue VHS warning screen is kept in
    standby — all its code (drawGate, gate buttons, enterAfterGate)
    is preserved below but switched OFF, so the game opens
@@ -104,6 +127,12 @@ var gateDragBtn = document.getElementById("gateDrag");
 var gateBtnSig = "";
 var settingsBackBtn = document.getElementById("settingsBackBtn");
 var settingsBackSig = "";
+var settingsGyroBtn = document.getElementById("settingsGyroBtn");
+var settingsModeABtn = document.getElementById("settingsModeABtn");
+var menuPlayBtn = document.getElementById("menuPlayBtn");
+var menuSettingsBtn = document.getElementById("menuSettingsBtn");
+var tryAgainBtn = document.getElementById("tryAgainBtn");
+var domHitSigs = {};
 
 function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
 function rand(n){ return Math.floor(Math.random()*n); }
@@ -222,7 +251,7 @@ function clampCamX(v){ return clamp(v, CAM_MIN_X, camMaxX()); }
 function startCamX(){ return clampCamX(2160-VW/2); }
 
 /* ---- images ---- */
-var IMG_NAMES = ["menu","cloud","paper","sky","settings-body","ufo-spin","ufo-spin-blur",
+var IMG_NAMES = ["menu","cloud","paper","sky","settings-body","settings-controls","ufo-spin","ufo-spin-blur",
   "cloud_dense0","cloud_dense1","cloud_dense2","sun",
   "battery_full","battery_mid",
   "battery_low","battery_empty"];
@@ -884,10 +913,18 @@ var gyro = { active:false, calibrated:false, pendingCalibrate:false,
   source:null, warningKind:null,
   motionCalibrated:false, motionYaw:0, motionPitch:0,
   motionLastTs:0, motionAngle:90,
-  /* v15 one-time authorization: flag shared on this origin so
-     the prototype in prototipo/ reads the same key and never
-     asks again after he authorized once here */
-  flagOk:(store.get("ufo-gyro-ok")==="1"), everWorked:false };
+  /* v32 REAL sensor state (his report: "entrei e não tava
+     ligado e lá mostrando que tava"): the saved preference
+     (settings.mode) is only what he WANTS; whether the
+     gyroscope is actually ON is proven live, this session,
+     by sensor events arriving. flagOk is kept only as the
+     shared hint for the prototype — it never again makes
+     the switch show ON, and never skips asking permission
+     in a tap while no events are flowing. */
+  flagOk:(store.get("ufo-gyro-ok")==="1"), everWorked:false,
+  sessionLive:false, grantedAt:0, denied:false,
+  permPending:null, pressedPill:false, pressedA:false, pressedBack:false,
+  pressedMenu:"" };
 function nowMs(){
   return (window.performance && performance.now) ? performance.now() : Date.now();
 }
@@ -1405,28 +1442,98 @@ function enterLandscapeFullscreen(){
 }
 
 function markGyroOk(){
+  /* a real sensor event arrived this session: this, and
+     only this, is what "gyroscope ON" means (v32) */
   gyro.everWorked = true;
+  gyro.sessionLive = true;
+  gyro.denied = false;
+  if(!gyro.grantedAt) gyro.grantedAt = nowMs();
   if(!gyro.flagOk){
     gyro.flagOk = true;
     store.set("ufo-gyro-ok","1");
   }
+}
+/* v32: is the sensor ACTUALLY flowing right now? Events
+   stop the moment iOS revokes/never granted permission, so
+   a recent event timestamp is the honest proof. */
+function gyroLive(){
+  if(!gyro.sessionLive) return false;
+  var now = nowMs();
+  return !!((gyro.lastOrientationAt && now-gyro.lastOrientationAt<1800) ||
+            (gyro.lastMotionAt && now-gyro.lastMotionAt<1800));
+}
+/* The one state the SETTINGS switch/LED is allowed to show:
+   "on"        sensor authorized AND events arriving now
+   "requesting" permission prompt is up / being asked
+   "waiting"   granted, events expected any instant
+   "awaiting"  saved ON but not authorized this session yet
+               (blue LED, switch OFF, "LIGAR": tap to ask)
+   "nosignal"  granted but no events came (switch OFF)
+   "denied"    he/iOS said no (switch OFF, mode reverted)
+   "off"       accelerometer / drag aiming chosen        */
+function gyroDisplayState(){
+  if(settings.mode!=="gyro") return gyro.denied ? "denied" : "off";
+  if(gyroLive()) return "on";
+  if(gyro.permissionOrientation==="requesting" ||
+     gyro.permissionMotion==="requesting") return "requesting";
+  if(gyro.denied) return "denied";
+  if(gyro.grantedAt)
+    return (nowMs()-gyro.grantedAt<2600) ? "waiting" : "nosignal";
+  return "awaiting";
 }
 function gyroNeedsPermission(){
   var o = window.DeviceOrientationEvent, m = window.DeviceMotionEvent;
   return !!((o && typeof o.requestPermission==="function") ||
             (m && typeof m.requestPermission==="function"));
 }
-/* Already authorized (granted this session, sensors actually
-   flowing, flag from a previous visit, or no permission gate
-   on this platform): enter straight in, never ask again. */
+/* v32: "already ok" now means proven THIS session — live
+   events, or permission granted in this session. The old
+   saved flag no longer counts: that was the lie (switch
+   showing ON with a dead sensor, and the tap never asking
+   permission again because the flag said it once worked). */
 function gyroAlreadyOk(){
-  return gyro.flagOk || gyro.everWorked || gyroPermissionReady() ||
-         !gyroNeedsPermission();
+  return gyroLive() || gyroPermissionReady();
 }
-/* Ask BOTH sensors synchronously inside the tap gesture (v7 lesson). */
+/* Permission was refused for real (both sensors answered
+   "denied", or there is no sensor at all): the switch goes
+   OFF for real — mode reverts to drag aiming and is saved,
+   so SETTINGS can never again show a dead ON. A rejected
+   promise (asked outside a proper tap) is NOT a refusal:
+   it just returns to "awaiting" and the next tap asks. */
+function gyroRefused(){
+  gyro.denied = true;
+  gyro.grantedAt = 0;
+  gyro.flagOk = false;
+  try{ window.localStorage.removeItem("ufo-gyro-ok"); }catch(e){}
+  if(settings.mode==="gyro"){
+    settings.mode = "accel";
+    saveSettings();
+  }
+  syncGyroButton();
+}
+function gyroSettleCheck(){
+  var o=gyro.permissionOrientation, m=gyro.permissionMotion;
+  function ok(v){ return v==="granted" || v==="not-required"; }
+  function no(v){ return v==="denied" || v==="unsupported"; }
+  if(ok(o) || ok(m)){
+    gyro.denied = false;
+    if(!gyro.grantedAt) gyro.grantedAt = nowMs();
+    return;
+  }
+  if(no(o) && no(m) && !gyroLive()) gyroRefused();
+}
+/* Ask BOTH sensors synchronously inside the tap gesture
+   (v7 lesson; v32: called from real DOM button clicks).
+   While no events are flowing this is asked on EVERY
+   activating tap — if iOS already granted it, the call
+   resolves "granted" silently with no prompt; if the
+   grant was reset (new session / home-screen app), the
+   prompt comes back instead of a dead ON switch. */
 function requestSensorPermissions(){
+  if(gyro.permPending) return gyro.permPending;
   gyro.requestCount++;
   gyro.permissionRequestedAt = nowMs();
+  gyro.denied = false;
   function req(Ctor, key){
     if(!Ctor){ gyro[key]="unsupported"; gyro[key+"Error"]=""; return null; }
     if(typeof Ctor.requestPermission !== "function"){
@@ -1436,7 +1543,8 @@ function requestSensorPermissions(){
     var p;
     try{ p = Ctor.requestPermission(); }
     catch(err){
-      gyro[key]="error";
+      /* asked outside a proper gesture: not a refusal */
+      gyro[key]="unknown";
       gyro[key+"Error"]=String((err&&err.name)||"Error")+
         ((err&&err.message)?": "+err.message:"");
       return null;
@@ -1444,14 +1552,16 @@ function requestSensorPermissions(){
     if(p && typeof p.then==="function"){
       p.then(function(res){
         gyro[key]=(res==="granted"||res==="denied")?res:String(res||"unknown");
-        if(res==="granted") markGyroOk();
-        else if(res==="denied" && !gyro.everWorked){
-          gyro.flagOk=false;
-          try{ window.localStorage.removeItem("ufo-gyro-ok"); }catch(e2){}
+        if(res==="granted"){
+          gyro.denied=false;
+          if(!gyro.grantedAt) gyro.grantedAt=nowMs();
         }
+        gyroSettleCheck();
         syncGyroButton();
       }, function(err){
-        gyro[key]="error";
+        /* rejection = wrong gesture/timing, never a "no":
+           back to awaiting, mode untouched, next tap asks */
+        gyro[key]="unknown";
         gyro[key+"Error"]=String((err&&err.name)||"Error")+
           ((err&&err.message)?": "+err.message:"");
         syncGyroButton();
@@ -1461,8 +1571,44 @@ function requestSensorPermissions(){
   }
   var pOrientation = req(window.DeviceOrientationEvent, "permissionOrientation");
   var pMotion = req(window.DeviceMotionEvent, "permissionMotion");
+  gyroSettleCheck();
+  var pending=[pOrientation,pMotion].filter(function(q){
+    return q && typeof q.then==="function";
+  });
+  if(pending.length){
+    var all=Promise.all(pending.map(function(q){
+      return q.then(function(r){ return r; },
+                    function(){ return "error"; });
+    }));
+    gyro.permPending={ orientation:pOrientation, motion:pMotion,
+                       all:all };
+    all.then(function(){ gyro.permPending=null; syncGyroButton(); });
+  }
   syncGyroButton();
-  return { orientation:pOrientation, motion:pMotion };
+  return gyro.permPending || { orientation:pOrientation, motion:pMotion };
+}
+/* v32: tapping the GYROSCOPE pill / A in SETTINGS.
+   Live ON -> tap turns it OFF (drag aiming).
+   Anything else (off, awaiting, denied, no signal) -> tap
+   turns it ON and asks permission in THIS tap; the LED
+   only goes green when events actually arrive, and a
+   refusal flips it back OFF (gyroRefused). Tapping while
+   it merely LOOKED on before now activates it for real
+   instead of toggling a dead switch off. */
+function settingsGyroTapAction(){
+  if(gyroDisplayState()==="on"){
+    settings.mode="accel"; gyro.denied=false; saveSettings();
+    return "off";
+  }
+  settings.mode="gyro"; gyro.denied=false; saveSettings();
+  if(!gyroLive()) requestSensorPermissions();
+  return "on-pending";
+}
+function settingsModeATapAction(){
+  if(settings.mode==="gyro" && gyroLive()) return "already-on";
+  settings.mode="gyro"; gyro.denied=false; saveSettings();
+  if(!gyroLive()) requestSensorPermissions();
+  return "on-pending";
 }
 function gyroStatusText(){
   return "ori: "+gyro.permissionOrientation+" | mot: "+gyro.permissionMotion;
@@ -1500,11 +1646,12 @@ function gyroWarningRect(){
   return { x:(VW-w)/2, y:44, w:w, h:40 };
 }
 function gyroPermissionReady(){
-  return gyro.flagOk || gyro.everWorked ||
+  /* v32: granted THIS session only — never the saved flag */
+  return gyroLive() ||
          gyro.permissionOrientation==="granted" ||
-         gyro.permissionOrientation==="not-required" ||
          gyro.permissionMotion==="granted" ||
-         gyro.permissionMotion==="not-required";
+         ((gyro.permissionOrientation==="not-required" ||
+           gyro.permissionMotion==="not-required") && !!gyro.grantedAt);
 }
 function gyroPermissionErrorText(){
   var parts=[];
@@ -1690,8 +1837,10 @@ function capturePowerSnapshot(){
    chiado/estouro from his MP3), then the loading bar, then
    the game calibrates on the position the phone is held in. */
 function requestGyroAndStart(opts){
-  if(settings.mode==="gyro" &&
-     (!opts || !opts.sensorPermissionRequested) && !gyroAlreadyOk())
+  /* v32: saved ON but sensor not flowing -> ask in this
+     PLAY tap, every time, whatever any old flag says */
+  if(settings.mode==="gyro" && !gyroLive() &&
+     (!opts || !opts.sensorPermissionRequested))
     requestSensorPermissions();
   gyro.calibrated=false; gyro.pendingCalibrate=true; gyro.active=false;
   gyro.source=null; gyro.motionCalibrated=false;
@@ -1764,43 +1913,44 @@ function isPlayTap(p){
    function feeds both the drawing and the hit tests, so the
    controls sit exactly where they are drawn, at any width. */
 function settingsLayout(){
-  /* v18: geometry measured on the photoreal camera body
-     (assets/img/settings-body.webp, generated from the video: grille left, two round buttons under it, raised
-     panel right with five pill slots. One layout feeds the
-     drawing and the hit tests, so every control sits exactly
-     on the body at any width. */
-  var px = Math.round(VW*0.405), pw = Math.round(VW*0.525);
-  var rowC = [131,170,207,244,280], rowH = 34;
+  /* v33: geometry measured on the HD photoreal body
+     (assets/img/settings-body.webp, 2560x1184): grille left
+     with two round buttons under it, recessed panel right
+     whose five pill slots centre on rowC. One layout feeds
+     the drawing and the hit tests, so every photographic
+     control sits exactly where it taps, at any width. */
+  var px = Math.round(VW*0.36), pw = Math.round(VW*0.565);
+  var rowC = [136,174,212,250,287], rowH = 34;
   var rowY = rowC.map(function(c){ return c-rowH/2; });
   var labelW = Math.round(clamp(VW*0.155,82,118));
   var ctlX = px+10+labelW+10;
   var sensStep = (px+pw-42-ctlX)/3;
-  var btnR = Math.round(clamp(VW*0.046,20,32));
+  var btnR = Math.round(clamp(VW*0.045,21,27));
   var smallR = Math.round(clamp(VW*0.023,13,16));
   return {
-    grille:{ x:Math.round(VW*0.057), y:90,
-             w:Math.round(VW*0.223), h:142 },
-    panel:{ x:Math.round(VW*0.37), y:96,
-            w:Math.round(VW*0.578), h:212 },
+    grille:{ x:Math.round(VW*0.047), y:88,
+             w:Math.round(VW*0.185), h:146 },
+    panel:{ x:Math.round(VW*0.311), y:94,
+            w:Math.round(VW*0.633), h:214 },
     px:px, pw:pw, rowY:rowY, rowC:rowC, rowH:rowH,
     labelW:labelW, ctlX:ctlX,
     modeA:{ cx:px+pw-72, cy:rowC[0], r:smallR },
     modeB:{ cx:px+pw-30, cy:rowC[0], r:smallR },
     modePill:{ x:px+10, y:rowC[1]-17, w:pw-92, h:34 },
-    back:{ cx:px+pw-38, cy:rowC[1], r:17 },
+    back:{ cx:px+pw-38, cy:rowC[1], r:19 },
     sens:[25,50,75,100].map(function(v,i){
       return { value:v, cx:ctlX+16+i*sensStep,
                cy:rowC[2], r:smallR-1 };
     }),
-    invertX:{ x:ctlX, y:rowC[3]-14, w:66, h:28 },
-    invertY:{ x:ctlX+78, y:rowC[3]-14, w:66, h:28 },
+    invertX:{ x:ctlX, y:rowC[3]-14, w:78, h:28 },
+    invertY:{ x:ctlX+90, y:rowC[3]-14, w:78, h:28 },
     diff:["easy","normal","hard"].map(function(v,i){
       var dw=(px+pw-14-ctlX-16)/3;
       return { value:v, label:DIFFICULTIES[v].label,
                x:ctlX+i*(dw+8), y:rowC[4]-14, w:dw, h:28 };
     }),
-    sound:{ cx:Math.round(VW*0.118), cy:272, r:btnR },
-    voice:{ cx:Math.round(VW*0.237), cy:272, r:btnR }
+    sound:{ cx:Math.round(VW*0.098), cy:270, r:btnR },
+    voice:{ cx:Math.round(VW*0.196), cy:270, r:btnR }
   };
 }
 function settingsRects(){ return settingsLayout(); }
@@ -1808,35 +1958,224 @@ function inCircle(p,c,pad){
   var dx=p.x-c.cx, dy=p.y-c.cy, r=c.r+(pad||0);
   return dx*dx+dy*dy<=r*r;
 }
-/* v28: the red back circle is also a real DOM button laid
-   exactly over its drawn hit target (r 17 drawn, 35 hit),
-   repositioned every frame like the gate buttons, so the
-   tap lands on iOS even if the canvas misses it. The canvas
-   hit test in handleTap stays as the fallback, and the
-   edge-swipe back is untouched. */
-function syncSettingsBackButton(){
-  if(!settingsBackBtn) return;
-  computeLayout();
-  if(state.screen!=="settings"){
-    if(settingsBackBtn.style.display!=="none"){
-      settingsBackBtn.style.display="none";
-      settingsBackSig="hidden";
-    }
+/* v32 DOM buttons over the canvas controls.
+   - The red back button is a REAL visible DOM button
+     disguised as the camcorder's own physical button
+     (CSS dome/bezel/shadow, pressed travel), inside a
+     generous invisible hit circle (r 19 drawn, r 37 hit).
+     It fires on pointerdown — the instant the finger
+     lands — with click as fallback, so voltar simply
+     works on iPhone. Canvas hit test + edge swipe stay
+     as further fallbacks.
+   - GYROSCOPE pill, A, PLAY, SETTINGS and Try Again get
+     invisible DOM buttons exactly over their drawn
+     controls, because iOS only reliably shows the motion
+     permission prompt from a click on a DOM element.
+     Their click handlers ask permission FIRST,
+     synchronously, then act. */
+function placeHitButton(el, key, r){
+  if(!el) return;
+  if(!r){
+    if(el.style.display!=="none") el.style.display="none";
+    domHitSigs[key]="hidden";
     return;
   }
-  var bk=settingsLayout().back, hit=bk.r+18;
   var sig=[view.rotated,view.scale,view.offX,view.offY,VW,
-           bk.cx,bk.cy,hit].join("|");
-  if(sig===settingsBackSig) return;
-  settingsBackSig=sig;
-  placeDomButton(settingsBackBtn,
-    { x:bk.cx-hit, y:bk.cy-hit, w:hit*2, h:hit*2 });
+           r.x,r.y,r.w,r.h].join("|");
+  if(sig===domHitSigs[key]) return;
+  domHitSigs[key]=sig;
+  placeDomButton(el,r);
 }
-if(settingsBackBtn) settingsBackBtn.addEventListener("click", function(e){
+/* v33 press physics (his ask: "que todos os botões tenham
+   física. E eu vejo sendo apertados os botões. Todos"):
+   EVERY SETTINGS control — sound, voice, A, B, the
+   GYROSCOPE housing, the red back button, sensitivity
+   25/50/75/100, invert X/Y, the three difficulty keys —
+   sinks under the finger (travel down, slight shrink,
+   contact shadow closing, face darkening) and springs
+   back on release with a small overshoot, like a real
+   physical key. A quick tap still shows the whole
+   press: the key stays down at least PRESS_MIN_HOLD ms
+   before springing back, so the press is always seen.
+   Depth is time-based, so drawing just asks pressDepth. */
+var pressFx = {};   /* key -> {start, held, releaseAt} */
+var PRESS_MIN_HOLD = 190, PRESS_ATTACK = 70, PRESS_SPRING = 300;
+function pressFxDown(key){
+  if(!key) return;
+  pressFx[key] = { start:nowMs(), held:true, releaseAt:0 };
+}
+function pressFxUp(key){
+  var f = key && pressFx[key];
+  if(!f || !f.held) return;
+  f.held = false;
+  f.releaseAt = Math.max(nowMs(), f.start + PRESS_MIN_HOLD);
+}
+function pressFxUpAll(){
+  for(var k in pressFx) pressFxUp(k);
+}
+function pressDepth(key){
+  var f = key && pressFx[key];
+  if(!f) return 0;
+  var now = nowMs(), a = (now - f.start)/PRESS_ATTACK;
+  var attack = a>=1 ? 1 : 1-Math.pow(1-Math.max(a,0),3);
+  if(f.held || now < f.releaseAt) return attack;
+  var u = (now - f.releaseAt)/PRESS_SPRING;
+  if(u>=1){ delete pressFx[key]; return 0; }
+  /* damped spring: rises back, pops a touch proud of the
+     panel (negative depth), then settles flush */
+  return Math.pow(1-u,2)*Math.cos(u*Math.PI*1.5);
+}
+/* which SETTINGS control is under this point — same
+   geometry and order as handleTap, so the key that
+   sinks is exactly the key that acts */
+function settingsPressKeyAt(p){
+  var R = settingsRects();
+  if(inCircle(p,R.back,18)) return "back";
+  if(inRect(p,R.modePill,4)) return "gyroPill";
+  if(inCircle(p,R.modeA,6)) return "modeA";
+  if(inCircle(p,R.modeB,6)) return "modeB";
+  for(var j=0;j<R.sens.length;j++)
+    if(inCircle(p,R.sens[j],5)) return "sens"+R.sens[j].value;
+  for(var k=0;k<R.diff.length;k++)
+    if(inRect(p,R.diff[k],4)) return "diff-"+R.diff[k].value;
+  if(inRect(p,R.invertX,4)) return "invertX";
+  if(inRect(p,R.invertY,4)) return "invertY";
+  if(inCircle(p,R.sound,5)) return "sound";
+  if(inCircle(p,R.voice,5)) return "voice";
+  return "";
+}
+function syncSettingsBackButton(){
+  computeLayout();
+  var sc=state.screen;
+  if(sc==="settings"){
+    var L=settingsLayout(), bk=L.back, hit=bk.r+18;
+    placeHitButton(settingsBackBtn,"back",
+      { x:bk.cx-hit, y:bk.cy-hit, w:hit*2, h:hit*2 });
+    var mp=L.modePill;
+    placeHitButton(settingsGyroBtn,"gyroPill",
+      { x:mp.x-4, y:mp.y-5, w:mp.w+8, h:mp.h+10 });
+    var ma=L.modeA, mah=ma.r+9;
+    placeHitButton(settingsModeABtn,"modeA",
+      { x:ma.cx-mah, y:ma.cy-mah, w:mah*2, h:mah*2 });
+  } else {
+    placeHitButton(settingsBackBtn,"back",null);
+    placeHitButton(settingsGyroBtn,"gyroPill",null);
+    placeHitButton(settingsModeABtn,"modeA",null);
+  }
+  if(sc==="menu"){
+    var rp=menuButtonRect(MENU_BUTTONS[0]);
+    placeHitButton(menuPlayBtn,"menuPlay",
+      { x:rp.x-6, y:rp.y-6, w:rp.size+12, h:rp.size+28 });
+    var rs=menuButtonRect(MENU_BUTTONS[2]);
+    placeHitButton(menuSettingsBtn,"menuSettings",
+      { x:rs.x-6, y:rs.y-6, w:rs.size+12, h:rs.size+28 });
+  } else {
+    placeHitButton(menuPlayBtn,"menuPlay",null);
+    placeHitButton(menuSettingsBtn,"menuSettings",null);
+  }
+  if(sc==="gameover"){
+    placeHitButton(tryAgainBtn,"tryAgain",
+      { x:(VW-400)/2, y:238, w:176, h:82 });
+  } else {
+    placeHitButton(tryAgainBtn,"tryAgain",null);
+  }
+}
+var backNavTimer = 0;
+function settingsBackAction(){
+  if(state.screen!=="settings" || backNavTimer) return;
+  audio.init();
+  /* v33: hold the frame ~170ms so he SEES the red button
+     sink under his finger before the menu returns; the
+     navigation is guaranteed by the timer (pointerup,
+     click fallback and re-taps cannot cancel or double
+     it), so voltar still simply works every time */
+  backNavTimer = setTimeout(function(){
+    backNavTimer = 0;
+    pressFxUp("back");
+    if(state.screen==="settings"){
+      toMenu();
+      syncSettingsBackButton();
+    }
+  },170);
+}
+if(settingsBackBtn){
+  settingsBackBtn.addEventListener("pointerdown", function(e){
+    e.preventDefault(); e.stopPropagation();
+    settingsBackBtn.classList.add("pressed");
+    settingsBackAction();
+  });
+  settingsBackBtn.addEventListener("click", function(e){
+    e.preventDefault(); e.stopPropagation();
+    settingsBackBtn.classList.remove("pressed");
+    settingsBackAction();   /* fallback if pointerdown missed */
+  });
+  ["pointerup","pointercancel","pointerleave"].forEach(function(ev){
+    settingsBackBtn.addEventListener(ev, function(){
+      settingsBackBtn.classList.remove("pressed");
+    });
+  });
+}
+function pressFeedback(el, key, set){
+  if(!el) return;
+  el.addEventListener("pointerdown", function(){
+    pressFxDown(key); set(true);
+  });
+  ["pointerup","pointercancel","pointerleave"].forEach(function(ev){
+    el.addEventListener(ev, function(){
+      pressFxUp(key); set(false);
+    });
+  });
+}
+pressFeedback(settingsBackBtn,"back",function(v){ gyro.pressedBack=v; });
+pressFeedback(settingsGyroBtn,"gyroPill",function(v){ gyro.pressedPill=v; });
+pressFeedback(settingsModeABtn,"modeA",function(v){ gyro.pressedA=v; });
+pressFeedback(menuPlayBtn,"menuPlay",function(v){ gyro.pressedMenu=v?"play":""; });
+pressFeedback(menuSettingsBtn,"menuSettings",function(v){
+  gyro.pressedMenu=v?"settings":""; });
+/* safety: a finger lifting anywhere releases every key,
+   so no button can stay sunk if its pointerup is missed */
+if(window.addEventListener){
+  window.addEventListener("pointerup", pressFxUpAll);
+  window.addEventListener("pointercancel", pressFxUpAll);
+}
+if(settingsGyroBtn) settingsGyroBtn.addEventListener("click", function(e){
   e.preventDefault(); e.stopPropagation();
   if(state.screen!=="settings") return;
+  settingsGyroTapAction();  /* asks permission first, in this click */
   audio.init();
-  toMenu();
+});
+if(settingsModeABtn) settingsModeABtn.addEventListener("click", function(e){
+  e.preventDefault(); e.stopPropagation();
+  if(state.screen!=="settings") return;
+  settingsModeATapAction(); /* asks permission first, in this click */
+  audio.init();
+});
+if(menuPlayBtn) menuPlayBtn.addEventListener("click", function(e){
+  e.preventDefault(); e.stopPropagation();
+  if(state.screen!=="menu") return;
+  if(settings.mode==="gyro" && !gyroLive())
+    requestSensorPermissions();   /* first, synchronously */
+  audio.init();
+  requestGyroAndStart({ sensorPermissionRequested:true });
+});
+if(menuSettingsBtn) menuSettingsBtn.addEventListener("click", function(e){
+  e.preventDefault(); e.stopPropagation();
+  if(state.screen!=="menu") return;
+  /* saved ON -> ask in this tap, so inside SETTINGS the
+     switch is live for real, or honestly shows LIGAR */
+  if(settings.mode==="gyro" && !gyroLive())
+    requestSensorPermissions();   /* first, synchronously */
+  audio.init();
+  state.screen="settings"; syncLoops(); syncGyroButton();
+  syncSettingsBackButton();
+});
+if(tryAgainBtn) tryAgainBtn.addEventListener("click", function(e){
+  e.preventDefault(); e.stopPropagation();
+  if(state.screen!=="gameover") return;
+  if(settings.mode==="gyro" && !gyroLive())
+    requestSensorPermissions();   /* first, synchronously */
+  audio.init();
+  requestGyroAndStart({ sensorPermissionRequested:true });
 });
 function handleTap(p, opts){
   var s = state.screen;
@@ -1852,7 +2191,14 @@ function handleTap(p, opts){
       if(inRect(p,{x:r.x,y:r.y,w:r.size,h:r.size+22},8)){
         if(b.name==="play") requestGyroAndStart(opts);
         else if(b.name==="scores"){ state.screen="scores"; syncLoops(); }
-        else if(b.name==="settings"){ state.screen="settings"; syncLoops(); }
+        else if(b.name==="settings"){
+          /* v32: entering SETTINGS with the gyroscope saved
+             ON asks permission in this very tap, so the
+             switch inside is live — or honestly not ON */
+          if(settings.mode==="gyro" && !gyroLive())
+            requestSensorPermissions();
+          state.screen="settings"; syncLoops();
+        }
         else if(b.name==="prototipo"){
           /* v30: grava onde a música do menu está (+timestamp)
              pro protótipo continuar dela, sem reiniciar */
@@ -1869,25 +2215,22 @@ function handleTap(p, opts){
   }
   if(s==="scores" || s==="credits"){ toMenu(); return; }
   if(s==="settings"){
+    if(backNavTimer) return;   /* back press playing out */
     var R=settingsRects();
-    /* v19: the red round back button, checked FIRST with a
-       generous tap target (r 17 drawn, 35 hit — a 70px circle)
-       so leaving SETTINGS always works, even a thumb-width off
-       centre; it still stops short of the B and 100% circles. */
-    if(inCircle(p,R.back,18)){ toMenu(); return; }
-    /* v18: the GYROSCOPE pill is a real on/off toggle — tap it
-       and the gyroscope turns off (drag aiming, B) or back on
-       (permission already asked synchronously in pointerdown
-       when turning on, see below). A/B pick directly. */
-    if(inRect(p,R.modePill,4)){
-      settings.mode = settings.mode==="gyro" ? "accel" : "gyro";
-      saveSettings(); return;
-    }
-    if(inCircle(p,R.modeA,6)){
-      settings.mode="gyro"; saveSettings(); return;
-    }
+    /* v32: the red physical back button (real DOM button
+       over it, generous hit circle) is checked FIRST here
+       too, as the canvas fallback, so leaving SETTINGS
+       always works even a thumb-width off centre. */
+    if(inCircle(p,R.back,18)){ settingsBackAction(); return; }
+    /* v32: the GYROSCOPE pill shows the REAL sensor state.
+       Canvas fallback for taps just outside the DOM button:
+       live ON -> off; anything else -> on + ask permission
+       in this tap (settingsGyroTapAction). A likewise;
+       B picks drag aiming directly. */
+    if(inRect(p,R.modePill,4)){ settingsGyroTapAction(); return; }
+    if(inCircle(p,R.modeA,6)){ settingsModeATapAction(); return; }
     if(inCircle(p,R.modeB,6)){
-      settings.mode="accel"; saveSettings(); return;
+      settings.mode="accel"; gyro.denied=false; saveSettings(); return;
     }
     for(var j=0;j<R.sens.length;j++)
       if(inCircle(p,R.sens[j],5)){
@@ -1923,18 +2266,14 @@ canvas.addEventListener("pointerdown", function(e){
   var warning = (state.screen==="game") ? gyroWarning() : null;
   var wr = warning ? gyroWarningRect() : null;
   var warningTap = !!(warning && inRect(p,wr,4));
-  /* SETTINGS: turning the gyroscope ON (A, or the pill while
-     it is off) asks permission synchronously here, inside the
-     tap gesture, before handleTap flips the mode; turning it
-     off asks nothing. */
-  var settingsGyroTap = false;
-  if(state.screen==="settings" && settings.mode!=="gyro"){
-    var SR=settingsRects();
-    settingsGyroTap = inCircle(p,SR.modeA,6) || inRect(p,SR.modePill,4);
-  }
-  if(((playTap && settings.mode==="gyro") || settingsGyroTap) &&
-     !gyroAlreadyOk()) requestSensorPermissions();
-  else if(warningTap) requestSensorPermissions();
+  /* v32: permission is asked from the real DOM buttons'
+     click handlers (PLAY / SETTINGS / GYROSCOPE pill / A /
+     Try Again) — the gesture iOS reliably honours. Canvas
+     taps that land just outside those buttons fall through
+     to handleTap, which asks in the same tap as a fallback.
+     Asking here on pointerdown as well would spend the
+     gesture on a call iOS may reject and block the click. */
+  if(warningTap) requestSensorPermissions();
   audio.init();
   pointer.down=true; pointer.x=p.x; pointer.y=p.y; pointer.moved=0;
   pointer.startX=p.x; pointer.startY=p.y; pointer.edgeDone=false;
@@ -1952,9 +2291,15 @@ canvas.addEventListener("pointerdown", function(e){
   if(state.screen==="settings" &&
      inCircle(p,settingsRects().back,18)) pointer.edge=0;
   if(warningTap){ retryGyroPermission({sensorPermissionRequested:true}); return; }
+  /* v33: sink whichever SETTINGS key is under the finger
+     (B, sensitivity, invert, difficulty, sound, voice and
+     the canvas fallbacks for back/pill/A; the DOM buttons
+     over back/pill/A sink themselves via pressFeedback) */
+  if(state.screen==="settings" && !pointer.edge)
+    pressFxDown(settingsPressKeyAt(p));
   if(pointer.edge) return;
   if(state.screen!=="game" && state.screen!=="loading" && state.screen!=="flash")
-    handleTap(p, { sensorPermissionRequested:playTap });
+    handleTap(p, {});
 });
 /* v19: how far inward an edge touch has travelled, or 0 when
    it is not (yet) a back swipe: 48px inward, mostly sideways. */
@@ -2015,8 +2360,11 @@ function pointerEnd(e){
     pointer.edge=0;
     if(swiped){ toMenu(); return; }
     if(Math.abs(ep.x-pointer.startX)+
-       Math.abs(ep.y-pointer.startY)<=6)
+       Math.abs(ep.y-pointer.startY)<=6){
+      pressFxDown(settingsPressKeyAt(
+        {x:pointer.startX,y:pointer.startY}));
       handleTap({x:pointer.startX,y:pointer.startY},{});
+    }
     return;
   }
   pointer.edge=0;
@@ -2028,7 +2376,9 @@ function pointerEnd(e){
     var bkR=settingsRects().back;
     if(inCircle(toDesign(e),bkR,18) &&
        inCircle({x:pointer.startX,y:pointer.startY},bkR,42)){
-      toMenu(); return;
+      pressFxDown("back");
+      settingsBackAction();
+      return;
     }
   }
   if(state.screen==="game" && pointer.moved<=2){
@@ -2837,8 +3187,13 @@ function drawMenuButtons(){
     ctx.save();
     /* transparent inside, like the trailer: white square outline
        over the camera photo, icon inside, label below */
+    var pressed=(gyro.pressedMenu===b.name);
     ctx.shadowColor="rgba(0,0,0,0.55)"; ctx.shadowBlur=3;
-    ctx.strokeStyle="#fff"; ctx.lineWidth=2.5;
+    if(pressed){
+      ctx.fillStyle="rgba(255,255,255,0.28)";
+      ctx.fillRect(r.x+1.25,r.y+1.25,r.size-2.5,r.size-2.5);
+    }
+    ctx.strokeStyle="#fff"; ctx.lineWidth=pressed?4:2.5;
     ctx.strokeRect(r.x+1.25,r.y+1.25,r.size-2.5,r.size-2.5);
     ctx.fillStyle="#fff";
     if(b.name==="play"){
@@ -2958,14 +3313,15 @@ function drawScores(){
   ctx.fillText("tap to go back",VW/2,268);
   ctx.textAlign="left";
 }
-/* SETTINGS body (v18, photoreal camera; v17 structure kept), from the original iOS
+/* SETTINGS body (v33, HD photoreal camera + photographic parts;
+   v17 structure kept), from the original iOS
    screen in the reference video: silver/light-blue digital
    camcorder body filling the screen, "DIGITAL / VIDEO
    CAMERA" printed top-right, speaker grille left with the
    sound and voice round buttons under it, raised CONTROLS
    panel right — A/B, dark GYROSCOPE/ACCELEROMETER pill with
    the red round button, SENSITIVITY and INVERT AXIS black
-   labels with orange text. The approved difficulty row sits
+   labels with blue text. The approved difficulty row sits
    in the fifth row, where the video shows another row
    continuing below INVERT AXIS. Drawn vector-crisp at any
    resolution; every control is functional where it is drawn
@@ -2993,12 +3349,20 @@ function condText(text,x,y,size,color,align,spacing){
 function drawSettings(){
   var L=settingsLayout(), NAVY="#16324f";
   var fs=clamp(VW/692,0.72,1);   /* type scale for narrow frames */
-  /* v18 photoreal camera body (generated HD from the video
-     frame): silver/light-blue molded plastic, swoosh sheen,
-     screws, real speaker-grille holes, raised panel with five
-     pill slots, two blank round buttons. Controls are drawn
-     over it exactly where settingsLayout puts their taps. */
-  var bodyIm=img("settings-body");
+  var tNow=state.time;
+  /* v33 photoreal SETTINGS: an HD photograph of the worn
+     silver-blue camcorder body (moulded ABS grain, scratches,
+     dust, real screws and speaker holes) and every control a
+     photographic physical part cut from a product photo of
+     real parts (assets/img/settings-controls.webp): domed
+     silver/navy buttons, extruded pill keys, black anodised
+     label plates, a charcoal switch housing with recessed
+     track and ribbed knob, glass LED domes in black bezels,
+     the glossy red back button. Lettering is silkscreened /
+     engraved over the parts and a photographic grain finish
+     ties the whole frame together. One layout feeds drawing
+     and hit tests, so controls sit where they tap. */
+  var bodyIm=img("settings-body"), ctrlIm=img("settings-controls");
   if(imgReady(bodyIm)){
     ctx.drawImage(bodyIm,0,0,VW,H);
   } else {
@@ -3009,35 +3373,160 @@ function drawSettings(){
     condText("DIGITAL",VW-22,22,25,NAVY,"right",1);
     condText("VIDEO CAMERA",VW-22,42,13,NAVY,"right",2);
   }
-  /* sound / voice icons printed on the body's round buttons */
-  function roundBtn(c,on,drawIcon){
+  /* photographed light: soft falloff at the edges */
+  var vg=ctx.createRadialGradient(VW/2,H*0.42,H*0.35,VW/2,H*0.5,VW*0.72);
+  vg.addColorStop(0,"rgba(10,25,45,0)");
+  vg.addColorStop(1,"rgba(10,25,45,0.18)");
+  ctx.fillStyle=vg; ctx.fillRect(0,0,VW,H);
+
+  /* photographic parts, measured on the controls sheet */
+  var SPR={
+    smallSilver:[272,252,252,252], smallNavy:[861,254,248,248],
+    largeSilver:[1425,205,340,340], red:[2011,211,328,328],
+    pillWhite:[128,682,524,286], pillNavy:[748,682,534,286],
+    plate:[1388,678,594,294], knob:[2103,703,244,244],
+    housing:[118,1162,1090,230],
+    ledGreen:[1384,1156,248,248], ledAmber:[1764,1156,248,248],
+    ledRed:[2138,1156,248,248] };
+  var SPR_FALLBACK={ smallSilver:"#c7d8ea", smallNavy:"#1d3a5c",
+    largeSilver:"#d5dee8", red:"#d81f14", pillWhite:"#eef4fa",
+    pillNavy:"#1d3a5c", plate:"#11161d", knob:"#d5dee8",
+    housing:"#232a33", ledGreen:"#1fae54", ledAmber:"#1e90ff",
+    ledRed:"#d81f14" };
+  function spriteCircle(name,cx,cy,r,opt){
+    opt=opt||{};
+    var s=SPR[name];
     ctx.save();
-    /* soft top light + lower rim so the icon sits IN the button */
-    ctx.beginPath(); ctx.arc(c.cx,c.cy,c.r-2,0,Math.PI*2); ctx.clip();
-    var lg=ctx.createLinearGradient(0,c.cy-c.r,0,c.cy+c.r);
-    lg.addColorStop(0,"rgba(255,255,255,0.20)");
-    lg.addColorStop(0.55,"rgba(255,255,255,0)");
-    lg.addColorStop(1,"rgba(30,60,95,0.16)");
-    ctx.fillStyle=lg; ctx.fillRect(c.cx-c.r,c.cy-c.r,c.r*2,c.r*2);
+    var pd=Math.max(opt.pressDepth||0,0);
+    if(opt.shadow!==false){
+      ctx.shadowColor=opt.glow||"rgba(10,25,45,0.55)";
+      ctx.shadowBlur=opt.glow?r*0.9
+        :Math.max(1.2,r*0.32*(1-0.68*pd));
+      ctx.shadowOffsetY=opt.glow?0
+        :Math.max(0.6,r*0.16*(1-0.72*pd));
+      ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2);
+      ctx.fillStyle="rgba(15,30,50,0.85)"; ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2); ctx.clip();
+    if(opt.alpha!=null) ctx.globalAlpha=opt.alpha;
+    if(opt.filter){ try{ ctx.filter=opt.filter; }catch(e){} }
+    if(imgReady(ctrlIm) && s)
+      ctx.drawImage(ctrlIm,s[0],s[1],s[2],s[3],cx-r,cy-r,r*2,r*2);
+    else { ctx.fillStyle=SPR_FALLBACK[name]||"#ccc";
+           ctx.fillRect(cx-r,cy-r,r*2,r*2); }
+    try{ ctx.filter="none"; }catch(e){}
+    var dk=(opt.darken||0)+0.15*pd;
+    if(dk>0.005){
+      ctx.fillStyle="rgba(8,18,34,"+Math.min(dk,0.6)+")";
+      ctx.fillRect(cx-r,cy-r,r*2,r*2);
+    }
+    ctx.restore();
+    ctx.beginPath(); ctx.arc(cx,cy,r-0.5,0,Math.PI*2);
+    ctx.strokeStyle="rgba(18,36,58,0.38)"; ctx.lineWidth=1; ctx.stroke();
+  }
+  /* pill key / plate: 3-slice so the photographed end bevels
+     keep their shape at any width */
+  function spritePill(name,x,y,w,h,radius,opt){
+    opt=opt||{};
+    var s=SPR[name];
+    ctx.save();
+    if(opt.shadow!==false){
+      var ppd=Math.max(opt.pressed?0.75:0,opt.pressDepth||0,0);
+      ctx.shadowColor="rgba(10,25,45,0.5)";
+      ctx.shadowBlur=4.5-3.2*Math.min(ppd,1);
+      ctx.shadowOffsetY=2.6-1.9*Math.min(ppd,1);
+      rrPath(x,y,w,h,radius);
+      ctx.fillStyle="rgba(15,30,50,0.85)"; ctx.fill();
+    }
+    rrPath(x,y,w,h,radius); ctx.clip();
+    if(imgReady(ctrlIm) && s){
+      ctx.drawImage(ctrlIm,s[0],s[1],s[2],s[3],x,y,w,h);
+    } else {
+      ctx.fillStyle=SPR_FALLBACK[name]||"#ccc"; ctx.fillRect(x,y,w,h);
+    }
+    var pdk=(opt.darken||0)+0.14*Math.max(opt.pressDepth||0,0);
+    if(pdk>0.005){
+      ctx.fillStyle="rgba(8,18,34,"+Math.min(pdk,0.6)+")";
+      ctx.fillRect(x,y,w,h);
+    }
+    ctx.restore();
+    rrPath(x,y,w,h,radius);
+    ctx.strokeStyle="rgba(18,36,58,0.35)"; ctx.lineWidth=1; ctx.stroke();
+  }
+  function engraved(text,x,y,size,color,align,spacing){
+    condText(text,x,y+1,size,"rgba(255,255,255,0.55)",align,spacing);
+    condText(text,x,y,size,color,align,spacing);
+  }
+  function printed(text,x,y,size,color,align,spacing){
+    condText(text,x,y+1,size,"rgba(0,0,0,0.45)",align,spacing);
+    condText(text,x,y,size,color,align,spacing);
+  }
+  /* v33 press travel: the whole key (part + lettering +
+     LED) sinks 2.4px and shrinks a touch around its own
+     centre while its socket stays put, so the travel
+     reads against the recess it sits in. Negative depth
+     (spring overshoot) pops it slightly proud. */
+  function pressTransform(cx,cy,depth,shrink){
+    var sc=1-(shrink||0.07)*depth;
+    ctx.translate(cx,cy+2.4*depth);
+    ctx.scale(sc,sc);
+    ctx.translate(-cx,-cy);
+  }
+  /* recessed circular socket a round button sits in */
+  function socket(c,extra){
+    var r=c.r+(extra||4);
+    ctx.save();
+    ctx.beginPath(); ctx.arc(c.cx,c.cy+1.5,r,0,Math.PI*2);
+    ctx.fillStyle="rgba(255,255,255,0.35)"; ctx.fill();
+    ctx.beginPath(); ctx.arc(c.cx,c.cy,r,0,Math.PI*2);
+    var g=ctx.createLinearGradient(0,c.cy-r,0,c.cy+r);
+    g.addColorStop(0,"rgba(25,50,80,0.55)");
+    g.addColorStop(0.35,"rgba(25,50,80,0.18)");
+    g.addColorStop(1,"rgba(25,50,80,0.05)");
+    ctx.fillStyle=g; ctx.fill();
+    ctx.beginPath(); ctx.arc(c.cx,c.cy,r,0,Math.PI*2);
+    ctx.strokeStyle="rgba(40,70,105,0.55)"; ctx.lineWidth=1.2; ctx.stroke();
+    ctx.restore();
+  }
+
+  /* sound / voice: big photographic silver buttons seated in
+     the body's own sockets, icons printed on the metal */
+  function roundBtn(c,on,drawIcon,key){
+    var depth=pressDepth(key);
+    socket(c,3);
+    ctx.save();
+    pressTransform(c.cx,c.cy,depth,0.075);
+    spriteCircle("largeSilver",c.cx,c.cy,c.r,
+                 { darken:on?0:0.16, pressDepth:depth });
+    /* lift the printed icon off the metal's dark reflection */
+    ctx.save();
+    ctx.beginPath(); ctx.arc(c.cx,c.cy,c.r-1,0,Math.PI*2); ctx.clip();
+    var iw2=ctx.createRadialGradient(c.cx,c.cy,0,c.cx,c.cy,c.r);
+    iw2.addColorStop(0,"rgba(240,246,252,0.34)");
+    iw2.addColorStop(0.72,"rgba(240,246,252,0.10)");
+    iw2.addColorStop(1,"rgba(240,246,252,0)");
+    ctx.fillStyle=iw2; ctx.fillRect(c.cx-c.r,c.cy-c.r,c.r*2,c.r*2);
     ctx.restore();
     ctx.save();
-    ctx.globalAlpha=on?1:0.35;
+    ctx.globalAlpha=on?0.92:0.4;
     ctx.strokeStyle=NAVY; ctx.fillStyle=NAVY; ctx.lineWidth=2.4;
-    ctx.shadowColor="rgba(255,255,255,0.65)";
+    ctx.shadowColor="rgba(255,255,255,0.75)";
     ctx.shadowOffsetY=1; ctx.shadowBlur=0;
     drawIcon(c);
     ctx.restore();
     if(!on){
       ctx.save();
-      ctx.strokeStyle="#c0271d"; ctx.lineWidth=3; ctx.lineCap="round";
+      ctx.strokeStyle="rgba(178,32,22,0.92)"; ctx.lineWidth=3;
+      ctx.lineCap="round";
       ctx.shadowColor="rgba(0,0,0,0.35)"; ctx.shadowBlur=2;
       ctx.shadowOffsetY=1;
       ctx.beginPath();
-      ctx.moveTo(c.cx-c.r*0.60,c.cy+c.r*0.60);
-      ctx.lineTo(c.cx+c.r*0.60,c.cy-c.r*0.60);
+      ctx.moveTo(c.cx-c.r*0.58,c.cy+c.r*0.58);
+      ctx.lineTo(c.cx+c.r*0.58,c.cy-c.r*0.58);
       ctx.stroke();
       ctx.restore();
     }
+    ctx.restore();   /* press travel */
   }
   roundBtn(L.sound,settings.sound,function(c){
     var k=c.r/24;
@@ -3048,10 +3537,8 @@ function drawSettings(){
     ctx.closePath(); ctx.fill();
     ctx.beginPath(); ctx.arc(c.cx+5*k,c.cy,6*k,-0.9,0.9); ctx.stroke();
     ctx.beginPath(); ctx.arc(c.cx+5*k,c.cy,10*k,-0.9,0.9); ctx.stroke();
-  });
-  /* v21 voice button: bubble with ♀/♂ inside and the state
-     printed under it — FEMININA, MASCULINA or DESLIGADA (dim
-     bubble + red slash) — so the cycle reads at a glance */
+  },"sound");
+  engraved("SOM",L.sound.cx,L.sound.cy+L.sound.r+10,8.5,NAVY,"center",1);
   roundBtn(L.voice,voiceOn(),function(c){
     var k=c.r/24;
     rrPath(c.cx-12*k,c.cy-9*k,24*k,17*k,6*k); ctx.stroke();
@@ -3065,168 +3552,279 @@ function drawSettings(){
       ctx.fillText(settings.voice==="masculina"?"♂":"♀",
                    c.cx,c.cy-0.5*k);
     }
-  });
-  condText(voiceLabel(),L.voice.cx,L.voice.cy+L.voice.r+8,9,
+  },"voice");
+  engraved(voiceLabel(),L.voice.cx,L.voice.cy+L.voice.r+10,8.5,
            NAVY,"center",1);
-  function smallCircle(c,selected,label){
+
+  /* small round physical button (A/B, sensitivity):
+     "on" = dark navy part seated in, white lettering, green
+     LED lens; "pending" = silver part, blue LED blinking
+     (sensor not live yet); "denied" = silver, red LED;
+     "off" = silver dome, engraved label */
+  function smallCircle(c,state,label,key){
+    var on=(state==="on");
+    var depth=pressDepth(key);
+    socket(c,3.5);
     ctx.save();
-    ctx.shadowColor="rgba(15,35,60,0.45)"; ctx.shadowBlur=4;
-    ctx.shadowOffsetY=2;
-    var rg=ctx.createRadialGradient(c.cx-5,c.cy-6,2,c.cx,c.cy,c.r);
-    if(selected){
-      rg.addColorStop(0,"#ffffff"); rg.addColorStop(0.75,"#e3eef8");
-      rg.addColorStop(1,"#b9d2e8");
-    } else {
-      rg.addColorStop(0,"#dbe9f5"); rg.addColorStop(1,"#9dbfdd");
+    pressTransform(c.cx,c.cy,depth,0.10);
+    spriteCircle(on?"smallNavy":"smallSilver",c.cx,c.cy,
+                 on?c.r-0.8:c.r,
+                 { darken:on?0:0.04, pressDepth:depth });
+    var size=Math.round((label.length>2?12.5:15)*fs)+2;
+    if(on) printed(label,c.cx,c.cy+1,size,"rgba(245,249,255,0.96)",
+                   "center",0);
+    else engraved(label,c.cx,c.cy+1,size,
+                  "rgba(35,64,96,0.92)","center",0);
+    if(state!=="off"){
+      var led=on?"ledGreen":state==="pending"?"ledAmber":"ledRed";
+      var blink=state==="pending" ? ((tNow%1.1)<0.7?1:0.25) : 1;
+      /* pending LED is BLUE (his ask: azul onde estava
+         amarelo) — the amber glass hue-rotated to blue;
+         GREEN stays reserved for truly on, red for denied */
+      spriteCircle(led,c.cx,c.cy-c.r+4.2,on?4.0:3.6,
+        { alpha:blink, shadow:false,
+          filter:state==="pending"
+            ?"hue-rotate(185deg) saturate(1.25)":null,
+          glow:on?"rgba(60,255,120,0.95)"
+               :state==="pending"?"rgba(60,170,255,0.9)"
+               :"rgba(255,60,40,0.8)" });
+      /* glow spill on the button face */
+      ctx.save();
+      ctx.globalAlpha=0.35*blink;
+      var gg=ctx.createRadialGradient(c.cx,c.cy-c.r+4.2,0,
+                                      c.cx,c.cy-c.r+4.2,10);
+      gg.addColorStop(0,on?"rgba(80,255,140,0.85)"
+                     :state==="pending"?"rgba(80,180,255,0.8)"
+                     :"rgba(255,80,60,0.8)");
+      gg.addColorStop(1,"rgba(0,0,0,0)");
+      ctx.fillStyle=gg;
+      ctx.beginPath(); ctx.arc(c.cx,c.cy-c.r+4.2,10,0,Math.PI*2);
+      ctx.fill();
+      ctx.restore();
     }
-    ctx.beginPath(); ctx.arc(c.cx,c.cy,c.r,0,Math.PI*2);
-    ctx.fillStyle=rg; ctx.fill();
-    ctx.restore();
-    ctx.beginPath(); ctx.arc(c.cx,c.cy,c.r,0,Math.PI*2);
-    ctx.strokeStyle=selected?NAVY:"rgba(70,105,145,0.85)";
-    ctx.lineWidth=selected?2.4:1.6; ctx.stroke();
-    ctx.save();
-    ctx.beginPath(); ctx.arc(c.cx,c.cy,c.r-1.5,Math.PI*1.05,Math.PI*1.75);
-    ctx.strokeStyle="rgba(255,255,255,0.85)"; ctx.lineWidth=1.6;
-    ctx.stroke(); ctx.restore();
-    condText(label,c.cx,c.cy+1,
-             Math.round((label.length>2?12.5:15)*fs)+2,
-             selected?NAVY:"rgba(60,90,125,0.8)","center",0);
+    ctx.restore();   /* press travel */
   }
+  /* black anodised label plate, blue silkscreen (his ask:
+     azul onde estava o amarelo/laranja das placas) */
   function etiqueta(text,row){
     var y=L.rowC[row]-11;
-    ctx.save();
-    ctx.shadowColor="rgba(15,35,60,0.4)"; ctx.shadowBlur=3;
-    ctx.shadowOffsetY=1.5;
-    rrPath(L.px+10,y,L.labelW,22,5);
-    ctx.fillStyle="#10151c"; ctx.fill();
-    ctx.restore();
-    rrPath(L.px+10,y,L.labelW,22,5);
-    ctx.strokeStyle="rgba(255,255,255,0.35)"; ctx.lineWidth=1; ctx.stroke();
-    condText(text,L.px+10+L.labelW/2,y+12,Math.round(13*fs)+1,
-             "#ff8c1a","center",1);
+    spritePill("plate",L.px+10,y,L.labelW,22,5,{});
+    var es=Math.min(Math.round(13*fs)+1,
+                    (L.labelW-12)/(text.length*0.60));
+    printed(text,L.px+10+L.labelW/2,y+12,es,
+            "rgba(63,176,255,0.97)","center",1);
   }
-  function pillBtn(r,on,label,size){
+  /* extruded physical key: white part raised, navy part
+     pressed in with lit lettering */
+  function pillBtn(r,on,label,size,key){
+    size=Math.min(size,(r.w-10)/(label.length*0.60));
+    var depth=pressDepth(key);
+    var dy=(on?2:0)+2.6*depth;
     ctx.save();
-    ctx.shadowColor="rgba(15,35,60,0.4)"; ctx.shadowBlur=4;
-    ctx.shadowOffsetY=2;
-    rrPath(r.x,r.y,r.w,r.h,r.h/2);
-    var g=ctx.createLinearGradient(0,r.y,0,r.y+r.h);
-    if(on){ g.addColorStop(0,"#33587f"); g.addColorStop(0.5,"#1d3a5c");
-            g.addColorStop(1,"#10253d"); }
-    else { g.addColorStop(0,"#ffffff"); g.addColorStop(0.55,"#d9e9f6");
-           g.addColorStop(1,"#aecbe6"); }
-    ctx.fillStyle=g; ctx.fill();
+    ctx.translate(r.x+r.w/2,r.y+r.h/2+dy);
+    ctx.scale(1-0.025*depth,1-0.09*depth);
+    ctx.translate(-(r.x+r.w/2),-(r.y+r.h/2));
+    spritePill(on?"pillNavy":"pillWhite",r.x,r.y,r.w,r.h,r.h/2,
+               { pressed:on, pressDepth:depth });
+    if(on) printed(label,r.x+r.w/2,r.y+r.h/2+1,size,
+                   "rgba(245,249,255,0.97)","center",1);
+    else engraved(label,r.x+r.w/2,r.y+r.h/2+1,size,
+                  NAVY,"center",1);
     ctx.restore();
-    rrPath(r.x,r.y,r.w,r.h,r.h/2);
-    ctx.strokeStyle=on?NAVY:"rgba(80,115,155,0.85)";
-    ctx.lineWidth=1.6; ctx.stroke();
-    ctx.save();
-    rrPath(r.x+3,r.y+2,r.w-6,9,4); ctx.clip();
-    ctx.fillStyle=on?"rgba(255,255,255,0.22)":"rgba(255,255,255,0.75)";
-    ctx.fillRect(r.x+3,r.y+2,r.w-6,9);
-    ctx.restore();
-    condText(label,r.x+r.w/2,r.y+r.h/2+1,size,
-             on?"#ffffff":NAVY,"center",1);
   }
-  /* row 1: CONTROLS + A / B, printed on the slot */
-  ctx.save();
-  ctx.shadowColor="rgba(255,255,255,0.7)"; ctx.shadowOffsetY=1;
-  condText("CONTROLS",L.px+18,L.rowC[0]+1,Math.round(20*fs)+2,
+
+  var gst=gyroDisplayState();
+  /* row 1: CONTROLS + A / B printed on the slot */
+  engraved("CONTROLS",L.px+18,L.rowC[0]-3,Math.round(20*fs)+2,
            NAVY,"left",2);
-  ctx.restore();
-  smallCircle(L.modeA,settings.mode==="gyro","A");
-  smallCircle(L.modeB,settings.mode==="accel","B");
-  /* row 2: dark GYROSCOPE/ACCELEROMETER pill = on/off toggle,
-     with a real switch and LED showing the state; red round
-     button beside it goes back, as in the video */
-  var mp=L.modePill, gyroOn=settings.mode==="gyro";
+  engraved("A GIROSCÓPIO · B ARRASTAR",L.px+19,L.rowC[0]+13,
+           Math.max(7.5,Math.round(8.5*fs)),"rgba(22,50,79,0.72)",
+           "left",1);
+  smallCircle(L.modeA,
+    gst==="on" ? "on"
+    : (gst==="awaiting"||gst==="requesting"||gst==="waiting")
+      ? "pending"
+    : (gst==="denied"||gst==="nosignal") ? "denied" : "off",
+    "A","modeA");
+  smallCircle(L.modeB,settings.mode==="accel" ? "on" : "off",
+              "B","modeB");
+
+  /* row 2: GYROSCOPE switch housing — the LED and switch
+     show the REAL sensor state (gyroDisplayState): green
+     ON only with events arriving; blue blinking + LIGAR
+     when saved on but not authorized yet (tap asks);
+     NEGADO / S/ SINAL with the switch OFF when refused or
+     silent. The glossy red physical back button (real DOM
+     hit circle over it) sits in the socket at the right. */
+  var mp=L.modePill;
+  var pillDepth=pressDepth("gyroPill");
+  var mdy=2.6*pillDepth;
+  var swW=clamp(mp.w*0.30,54,88);       /* switch track width */
+  var sliceW=swW+22;                    /* housing track slice */
+  (function drawHousing(){
+    var x=mp.x,y=mp.y+mdy,w=mp.w,h=mp.h,s=SPR.housing;
+    ctx.save();
+    ctx.shadowColor="rgba(10,25,45,0.55)";
+    ctx.shadowBlur=6-4.2*Math.min(Math.max(pillDepth,0),1);
+    ctx.shadowOffsetY=3-2.2*Math.min(Math.max(pillDepth,0),1);
+    rrPath(x,y,w,h,h/2);
+    ctx.fillStyle="rgba(15,30,50,0.9)"; ctx.fill();
+    ctx.restore();
+    ctx.save();
+    rrPath(x,y,w,h,h/2); ctx.clip();
+    if(imgReady(ctrlIm)){
+      /* left cap + stretched blank middle + the photographed
+         recessed track at its natural proportion on the right */
+      var capS=180, capD=h*0.8, rightS=620;
+      ctx.drawImage(ctrlIm,s[0],s[1],capS,s[3],x,y,capD,h);
+      ctx.drawImage(ctrlIm,s[0]+capS,s[1],s[2]-rightS-capS,s[3],
+                    x+capD,y,w-capD-sliceW,h);
+      ctx.drawImage(ctrlIm,s[0]+s[2]-rightS,s[1],rightS,s[3],
+                    x+w-sliceW,y,sliceW,h);
+    } else {
+      ctx.fillStyle=SPR_FALLBACK.housing; ctx.fillRect(x,y,w,h);
+    }
+    ctx.restore();
+    rrPath(x,y,w,h,h/2);
+    ctx.strokeStyle="rgba(8,18,34,0.6)"; ctx.lineWidth=1; ctx.stroke();
+  })();
+  /* LED glass dome in its black bezel */
+  var ledX=mp.x+18, ledY=mp.y+mdy+mp.h/2;
+  var ledName="ledRed", ledAlpha=1, ledGlow=null, ledFilter=null;
+  /* LED colours (his ask): GREEN only when the sensor is
+     truly live (gyroLive); BLUE blinking while waiting to
+     be turned on / asking — azul onde estava o amarelo,
+     the amber glass hue-rotated; red denied, dark off */
+  if(gst==="on"){ ledName="ledGreen"; ledGlow="rgba(60,255,120,0.98)"; }
+  else if(gst==="awaiting"){
+    ledName="ledAmber"; ledGlow="rgba(60,170,255,0.95)";
+    ledFilter="hue-rotate(185deg) saturate(1.25)";
+    ledAlpha=(tNow%1.1)<0.7?1:0.22;
+  } else if(gst==="requesting"||gst==="waiting"){
+    ledName="ledAmber"; ledGlow="rgba(60,170,255,0.95)";
+    ledFilter="hue-rotate(185deg) saturate(1.25)";
+    ledAlpha=(tNow%0.55)<0.34?1:0.22;
+  } else if(gst==="denied"||gst==="nosignal"){
+    ledName="ledRed"; ledGlow="rgba(255,60,40,0.8)";
+  } else {
+    ledName="ledRed"; ledFilter="grayscale(1) brightness(0.45)";
+  }
+  if(ledGlow){
+    ctx.save();
+    ctx.globalAlpha=(gst==="on"?0.58:0.4)*ledAlpha;
+    var lg2=ctx.createRadialGradient(ledX,ledY,0,ledX,ledY,17);
+    lg2.addColorStop(0,ledGlow); lg2.addColorStop(1,"rgba(0,0,0,0)");
+    ctx.fillStyle=lg2;
+    ctx.beginPath(); ctx.arc(ledX,ledY,17,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+  spriteCircle(ledName,ledX,ledY,gst==="on"?8.4:7.6,
+               { alpha:ledAlpha, filter:ledFilter,
+                 glow:ledGlow, shadow:!!ledGlow });
+  var pillText=(gst==="off") ? "ACCELEROMETER" : "GYROSCOPE";
+  var pillSize=Math.min(Math.round((gst==="off"?15.5:18)*fs)+1,
+                        (mp.w-sliceW-46)/(pillText.length*0.74));
+  printed(pillText,mp.x+32,mp.y+mdy+mp.h/2+1,pillSize,
+          gst==="on" ? "rgba(255,255,255,0.97)"
+          : gst==="off" ? "rgba(205,222,238,0.88)"
+          : "rgba(185,224,255,0.97)","left",1);
+  /* switch: state tint inside the photographed recessed
+     track, ribbed metal knob. Knob right + ON only when
+     live; middle while asking; left otherwise, with the
+     honest word printed in the track. */
+  var track={ x:mp.x+mp.w-sliceW+3, y:mp.y+mdy+7,
+              w:sliceW-9, h:20 };
   ctx.save();
-  ctx.shadowColor="rgba(10,25,45,0.55)"; ctx.shadowBlur=5;
-  ctx.shadowOffsetY=2;
-  rrPath(mp.x,mp.y,mp.w,mp.h,mp.h/2);
-  var mg=ctx.createLinearGradient(0,mp.y,0,mp.y+mp.h);
-  mg.addColorStop(0,"#3a5068"); mg.addColorStop(0.45,"#1a2a42");
-  mg.addColorStop(1,"#0a1424");
-  ctx.fillStyle=mg; ctx.fill();
+  rrPath(track.x,track.y,track.w,track.h,track.h/2); ctx.clip();
+  ctx.fillStyle=gst==="on" ? "rgba(24,150,64,0.50)"
+    : (gst==="awaiting"||gst==="requesting"||gst==="waiting")
+      ? "rgba(18,105,205,0.50)"
+    : (gst==="denied"||gst==="nosignal") ? "rgba(170,36,22,0.45)"
+    : "rgba(10,16,24,0.25)";
+  ctx.fillRect(track.x,track.y,track.w,track.h);
   ctx.restore();
-  ctx.save();
-  rrPath(mp.x,mp.y,mp.w,mp.h,mp.h/2); ctx.clip();
-  ctx.fillStyle="rgba(255,255,255,0.07)";
-  for(var rx=mp.x+6;rx<mp.x+mp.w;rx+=5) ctx.fillRect(rx,mp.y,1.6,mp.h);
-  var mgl=ctx.createLinearGradient(0,mp.y,0,mp.y+12);
-  mgl.addColorStop(0,"rgba(255,255,255,0.28)");
-  mgl.addColorStop(1,"rgba(255,255,255,0)");
-  ctx.fillStyle=mgl; ctx.fillRect(mp.x,mp.y,mp.w,12);
-  ctx.restore();
-  rrPath(mp.x,mp.y,mp.w,mp.h,mp.h/2);
-  ctx.strokeStyle="rgba(8,18,34,0.95)"; ctx.lineWidth=1.5; ctx.stroke();
-  /* LED */
-  ctx.save();
-  if(gyroOn){ ctx.shadowColor="rgba(60,255,120,0.9)"; ctx.shadowBlur=7; }
-  ctx.beginPath(); ctx.arc(mp.x+17,mp.y+mp.h/2,4.5,0,Math.PI*2);
-  ctx.fillStyle=gyroOn?"#3dff7a":"#5a6a7a"; ctx.fill();
-  ctx.restore();
-  ctx.beginPath(); ctx.arc(mp.x+15.5,mp.y+mp.h/2-1.5,1.5,0,Math.PI*2);
-  ctx.fillStyle="rgba(255,255,255,0.9)"; ctx.fill();
-  condText(gyroOn?"GYROSCOPE":"ACCELEROMETER",
-           mp.x+30,mp.y+mp.h/2+1,Math.round((gyroOn?18:15.5)*fs)+1,
-           gyroOn?"#ffffff":"rgba(210,225,240,0.85)","left",1);
-  /* switch track + knob at the right end of the pill */
-  var sw={ x:mp.x+mp.w-56, y:mp.y+7, w:46, h:20 };
-  rrPath(sw.x,sw.y,sw.w,sw.h,sw.h/2);
-  var sg=ctx.createLinearGradient(0,sw.y,0,sw.y+sw.h);
-  if(gyroOn){ sg.addColorStop(0,"#1e7a3c"); sg.addColorStop(1,"#0f4d24"); }
-  else { sg.addColorStop(0,"#4a5a6c"); sg.addColorStop(1,"#2a3644"); }
-  ctx.fillStyle=sg; ctx.fill();
-  ctx.strokeStyle="rgba(0,0,0,0.55)"; ctx.lineWidth=1.2; ctx.stroke();
-  condText(gyroOn?"ON":"OFF",sw.x+(gyroOn?14:32),sw.y+sw.h/2+0.5,10,
-           "#ffffff","center",0);
-  var knobX=gyroOn?sw.x+sw.w-11:sw.x+11;
-  ctx.save();
-  ctx.shadowColor="rgba(0,0,0,0.5)"; ctx.shadowBlur=3; ctx.shadowOffsetY=1;
-  var kg=ctx.createRadialGradient(knobX-3,sw.y+sw.h/2-4,1,
-                                  knobX,sw.y+sw.h/2,9);
-  kg.addColorStop(0,"#ffffff"); kg.addColorStop(1,"#b9cddd");
-  ctx.beginPath(); ctx.arc(knobX,sw.y+sw.h/2,8.5,0,Math.PI*2);
-  ctx.fillStyle=kg; ctx.fill();
-  ctx.restore();
-  var bk=L.back;
-  ctx.save();
-  ctx.shadowColor="rgba(60,10,5,0.5)"; ctx.shadowBlur=5; ctx.shadowOffsetY=2;
-  var bg2=ctx.createRadialGradient(bk.cx-6,bk.cy-7,2,bk.cx,bk.cy,bk.r);
-  bg2.addColorStop(0,"#ff9a8a"); bg2.addColorStop(0.5,"#e02318");
-  bg2.addColorStop(1,"#7d0d06");
-  ctx.beginPath(); ctx.arc(bk.cx,bk.cy,bk.r,0,Math.PI*2);
-  ctx.fillStyle=bg2; ctx.fill();
-  ctx.restore();
-  ctx.beginPath(); ctx.arc(bk.cx,bk.cy,bk.r,0,Math.PI*2);
-  ctx.strokeStyle="rgba(90,10,5,0.9)"; ctx.lineWidth=2; ctx.stroke();
-  ctx.save();
-  ctx.fillStyle="rgba(255,255,255,0.35)";
-  ctx.beginPath();
-  ctx.ellipse(bk.cx-5,bk.cy-8,7,4,-0.6,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="rgba(255,255,255,0.95)";
-  ctx.shadowColor="rgba(0,0,0,0.4)"; ctx.shadowOffsetY=1;
-  ctx.beginPath();
-  ctx.moveTo(bk.cx+5,bk.cy-7); ctx.lineTo(bk.cx-6,bk.cy);
-  ctx.lineTo(bk.cx+5,bk.cy+7);
-  ctx.closePath(); ctx.fill();
-  ctx.restore();
+  var knobPos=(gst==="on") ? 1
+    : (gst==="requesting"||gst==="waiting") ? 0.5 : 0;
+  var trackText=gst==="on" ? "ON"
+    : gst==="off" ? "OFF"
+    : gst==="awaiting" ? "LIGAR"
+    : gst==="denied" ? "NEGADO"
+    : gst==="nosignal" ? "S/ SINAL" : "···";
+  printed(trackText,
+          knobPos===1 ? track.x+17
+          : knobPos===0.5 ? track.x+track.w/2
+          : track.x+track.w-19,
+          track.y+track.h/2+0.5,
+          trackText.length>4 ? 8.5 : 10.5,
+          "rgba(255,255,255,0.96)","center",0);
+  var knobX=track.x+12+knobPos*(track.w-24),
+      knobY=track.y+track.h/2;
+  spriteCircle("knob",knobX,knobY,10,{});
+  if(pillDepth>0.02){
+    ctx.save();
+    rrPath(mp.x,mp.y+mdy,mp.w,mp.h,mp.h/2);
+    ctx.fillStyle="rgba(8,18,34,"+
+      (0.16*Math.min(pillDepth,1)).toFixed(3)+")";
+    ctx.fill();
+    ctx.restore();
+  }
+  /* back button: glossy red photographic part in its
+     socket, sinking like every other key (travel down,
+     shrink, shadow closing, face darkening) */
+  var backDepth=pressDepth("back");
+  socket(L.back,5);
+  spriteCircle("red",L.back.cx,L.back.cy+2.4*backDepth,
+               (L.back.r+1)*(1-0.09*backDepth),
+               { pressDepth:backDepth });
+
   /* row 3: SENSITIVITY 25/50/75/100 */
   etiqueta("SENSITIVITY",2);
   L.sens.forEach(function(c){
-    smallCircle(c,settings.sens===c.value,String(c.value));
+    smallCircle(c,settings.sens===c.value ? "on" : "off",
+                String(c.value),"sens"+c.value);
   });
   /* row 4: INVERT AXIS X / Y */
   etiqueta("INVERT AXIS",3);
-  pillBtn(L.invertX,settings.invertX,"X",15);
-  pillBtn(L.invertY,settings.invertY,"Y",15);
-  /* row 5: difficulty he approved, same body language */
+  pillBtn(L.invertX,settings.invertX,"X",15,"invertX");
+  pillBtn(L.invertY,settings.invertY,"Y",15,"invertY");
+  /* row 5: difficulty he approved, same physical parts */
   etiqueta("DIFICULDADE",4);
   L.diff.forEach(function(r){
-    pillBtn(r,settings.diff===r.value,r.label,Math.round(13*fs)+1);
+    pillBtn(r,settings.diff===r.value,r.label,
+            Math.round(13*fs)+1,"diff-"+r.value);
   });
+
+  /* photographic finish: fine grain + a whisper of dust over
+     body, parts and lettering alike, so nothing looks pasted */
+  if(!drawSettings._grain){
+    try{
+      var gc=document.createElement("canvas");
+      gc.width=gc.height=220;
+      var gx=gc.getContext("2d");
+      var id=gx.createImageData(220,220);
+      for(var i=0;i<id.data.length;i+=4){
+        var v=110+Math.floor(Math.random()*90);
+        id.data[i]=id.data[i+1]=id.data[i+2]=v; id.data[i+3]=255;
+      }
+      gx.putImageData(id,0,0);
+      drawSettings._grain=ctx.createPattern(gc,"repeat");
+    }catch(e){ drawSettings._grain=null; }
+  }
+  if(drawSettings._grain){
+    ctx.save();
+    try{ ctx.globalCompositeOperation="overlay"; }catch(e){}
+    ctx.globalAlpha=0.10;
+    ctx.fillStyle=drawSettings._grain;
+    ctx.fillRect(0,0,VW,H);
+    ctx.restore();
+  }
+  ctx.save();
+  for(var d=0;d<130;d++){
+    var px2=((d*197.3)%1)*VW, py2=((d*89.7+31)%1)*H;
+    ctx.fillStyle=d%3?"rgba(255,255,255,0.05)":"rgba(10,20,35,0.05)";
+    ctx.fillRect(px2,py2,1.1,1.1);
+  }
+  ctx.restore();
   ctx.textAlign="left"; ctx.textBaseline="top";
 }
 function drawCredits(){
@@ -4146,6 +4744,14 @@ window.__UFOIOS__={
   drawStart:drawStart, settingsBackBtn:settingsBackBtn,
   syncSettingsBackButton:syncSettingsBackButton,
   drawSettings:drawSettings, drawMenu:drawMenu,
+  gyroLive:gyroLive, gyroDisplayState:gyroDisplayState,
+  settingsGyroTapAction:settingsGyroTapAction,
+  settingsModeATapAction:settingsModeATapAction,
+  settingsGyroBtn:settingsGyroBtn, settingsModeABtn:settingsModeABtn,
+  pressDepth:pressDepth, pressFxDown:pressFxDown,
+  pressFxUp:pressFxUp, settingsPressKeyAt:settingsPressKeyAt,
+  menuPlayBtn:menuPlayBtn, menuSettingsBtn:menuSettingsBtn,
+  tryAgainBtn:tryAgainBtn,
   drawGameOver:drawGameOver, flickerDrop:flickerDrop,
   menuOx:menuOx, applySoundSetting:applySoundSetting,
   voiceOn:voiceOn, voiceLabel:voiceLabel, voiceFile:voiceFile,
