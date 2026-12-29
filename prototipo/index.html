@@ -52,7 +52,7 @@
 var IMG = window.__IMG__||{};
 var SND = window.__SND__||{};
 
-var VERSION = "v17 giro";
+var VERSION = "v18 giro";
 var W = 320, H = 240;   // original logical frame; VW widens it for landscape
 var VW = 320;           // visible logical width (>= W), height stays H
 var CAM_MIN_X = 2, CAM_MAX_X = 3758, CAM_MIN_Y = 0, CAM_MAX_Y = 2484;
@@ -121,6 +121,43 @@ function clearGyroOk(){
 }
 var bestRecord = parseFloat(store.get("ufoOnTapeRecord") || "0") || 0;
 
+/* ---- single audio owner across documents (same origin) ----
+   The menu music exists in more than one document: this prototype
+   and the main game, and possibly a second copy of this very page
+   (home-screen app + Safari tab, bfcache restore). If two documents
+   keep a copy of the loop alive, stopping it here at PLAY still
+   leaves the other copy sounding over the game, and returning to
+   the menu after dying starts this copy again on top of it -- two
+   offset musics. So exactly one document owns the audio at a time:
+   a user tap here (and entering the menu / starting a run) claims
+   ownership through localStorage + BroadcastChannel, and any other
+   document hearing a newer claim pauses every loop and stays silent
+   until it is tapped again. */
+var AUDIO_OWNER_KEY = "ufo-audio-owner";
+var audioInstanceId = Date.now().toString(36) + "-" +
+                      Math.random().toString(36).slice(2);
+var audioClaimAt = 0;
+var audioMutedByOther = false;
+var audioOwnerChannel = null;
+function claimAudioOwnership(){
+  audioMutedByOther = false;
+  audioClaimAt = Date.now();
+  var rec = JSON.stringify({ id: audioInstanceId, t: audioClaimAt });
+  store.set(AUDIO_OWNER_KEY, rec);
+  if(audioOwnerChannel){
+    try { audioOwnerChannel.postMessage(rec); } catch(e){}
+  }
+}
+function onAudioOwnerClaim(raw){
+  var rec = null;
+  try { rec = JSON.parse(raw || "null"); } catch(e){}
+  if(!rec || rec.id === audioInstanceId || !isFinite(rec.t)) return;
+  if(rec.t < audioClaimAt) return;  // stale claim, we claimed later
+  audioMutedByOther = true;
+  audio.pauseAllLoops();
+  audio.killAmbient();
+}
+
 /* ---- difficulty (prototype addition, chosen in Options) ----
    NORMAL keeps the approved speed scale, minus the dead stretches
    where the saucer sat parked; FACIL is slower and more predictable;
@@ -175,7 +212,7 @@ function imgReady(im){ return im && im.complete && im.naturalWidth > 0; }
 /* ---- audio: WebAudio buffers decoded once on first tap ---- */
 var audio = {
   ctx: null, master: null, buffers: {}, decoding: false, ready: false,
-  loops: {}, loopNodes: {}, ambient: 0,
+  loops: {}, loopNodes: {}, ambient: 0, ambientNodes: [],
   resumeCtx: function(){
     // iOS also parks the context in "interrupted" (call, Siri,
     // backgrounding): resume from ANY non-running state, or the
@@ -271,6 +308,7 @@ var audio = {
        while the menu is on screen, the car loop only in game.
        No caller -- decode callback, pageshow/visibility restore,
        stray tap -- can start one over the wrong screen. */
+    if(audioMutedByOther) return;  // another document owns the audio
     if(typeof state !== "undefined"){
       if(name === "menu" && state.screen !== "menu") return;
       if(name === "car" && state.screen !== "game") return;
@@ -347,6 +385,7 @@ var audio = {
   pauseAllLoops: function(){
     var self = this;
     Object.keys(this.loops).forEach(function(n){ self.pauseLoop(n); });
+    this.killAmbient();
   },
   stopLoop: function(name){
     var node = this.loops[name];
@@ -358,14 +397,48 @@ var audio = {
     Object.keys(this.loops).forEach(function(n){ self.stopLoop(n); });
   },
   ambientPlay: function(name, gain){
+    /* Ambient one-shots belong to gameplay only, and only in the
+       document that owns the audio. They are long (car passes and
+       police run 13-22 s), so every node is registered: leaving the
+       game (death, eject, pagehide, another document claiming the
+       audio) must cut them, or they keep sounding over the menu as
+       a second track under the menu music. */
+    if(audioMutedByOther) return;
+    if(typeof state !== "undefined" && state.screen !== "game") return;
     if(!this.ctx || !this.buffers[name] || this.ambient >= 3) return;
     var self = this, node = this.play(name, gain, false);
     if(node){
-      this.ambient++;
-      node.src.onended = function(){ self.ambient = Math.max(0, self.ambient - 1); };
+      this.ambientNodes.push(node);
+      this.ambient = this.ambientNodes.length;
+      node.src.onended = function(){
+        var i = self.ambientNodes.indexOf(node);
+        if(i >= 0) self.ambientNodes.splice(i, 1);
+        self.ambient = self.ambientNodes.length;
+      };
     }
+  },
+  killAmbient: function(){
+    var list = this.ambientNodes;
+    this.ambientNodes = [];
+    this.ambient = 0;
+    for(var i = 0; i < list.length; i++) this.killNode(list[i]);
   }
 };
+/* Hear other documents claiming the audio (see AUDIO_OWNER_KEY
+   above): storage fires in every other same-origin document,
+   BroadcastChannel covers the same ground where available. */
+if(window.addEventListener)
+  window.addEventListener("storage", function(e){
+    if(e && e.key === AUDIO_OWNER_KEY) onAudioOwnerClaim(e.newValue);
+  });
+try {
+  if(window.BroadcastChannel){
+    audioOwnerChannel = new BroadcastChannel(AUDIO_OWNER_KEY);
+    audioOwnerChannel.onmessage = function(e){
+      onAudioOwnerClaim(e && e.data);
+    };
+  }
+} catch(e){ audioOwnerChannel = null; }
 /* The prototype menu plays the SAME music as the main game's menu
    (menu-original-loop, embedded as "menu") -- UFO_2 is only the main
    game's Try Again music and does not belong here. It starts on the
@@ -427,8 +500,13 @@ function sharedMenuMusicOffset(){
   return wrapMenuMusicPos(rec.pos + Math.max(0, elapsedMs) / 1000);
 }
 function syncLoops(){
+  if(audioMutedByOther){
+    audio.pauseAllLoops();  // another document owns the audio
+    return;
+  }
   if(state.screen === "menu"){
     audio.pauseLoop("car");
+    audio.killAmbient();  // no gameplay ambience over the menu
     /* A shared record newer than anything this page wrote means the
        main game played the menu music after we last did (e.g. this
        page came back from the back/forward cache): drop our stale
@@ -504,6 +582,10 @@ function resetTimers(){
 }
 
 function startGame(){
+  /* PLAY: this document takes the audio, and the menu music ends
+     here -- syncLoops() below pauses it before the car loop starts,
+     and the claim silences any other document's copy of it. */
+  claimAudioOwnership();
   state.screen = "game";
   state.elapsed = 0;
   state.cam = { x: startCamX(), y: 1250 };
@@ -528,6 +610,7 @@ function startGame(){
   syncLoops();
 }
 function toMenu(){
+  claimAudioOwnership();  // menu music returns here, and only here
   state.screen = "menu";
   state.menuMode = "normal";
   syncLoops();
@@ -538,6 +621,7 @@ function toMenu(){
    button, so the first tap cannot accidentally start the game. */
 function enterFromSplash(){
   if(state.screen !== "splash") return false;
+  claimAudioOwnership();
   audio.init();
   state.screen = "menu";
   state.menuMode = "normal";
@@ -1002,6 +1086,7 @@ if(gyroBtn) gyroBtn.addEventListener("click", function(e){
   requestSensorPermissions(state.screen === "game");
   e.preventDefault();
   e.stopPropagation();
+  claimAudioOwnership();
   audio.init();
   syncLoops();
   if(state.screen === "game")
@@ -1129,6 +1214,7 @@ canvas.addEventListener("pointerdown", function(e){
   // the activation window is lost easily, and a request made after
   // other work can reject without ever showing the prompt.
   if(playTap) requestSensorPermissions();
+  claimAudioOwnership();  // a tap here takes the audio back
   audio.init();
   pointer.down = true; pointer.x = p.x; pointer.y = p.y;
   pointer.startX = p.x; pointer.startY = p.y; pointer.moved = 0;
@@ -1963,6 +2049,9 @@ function frame(ts){
   if(state.screen !== "game"){
     var carNode = audio.loops["car"];
     if(carNode && !carNode.paused) audio.pauseLoop("car");
+    else if(audio.loopNodes["car"] && audio.loopNodes["car"].length)
+      audio.killLoopNodes("car");
+    if(audio.ambientNodes.length) audio.killAmbient();
   }
   if(state.screen === "game") updateGame(dt);
   draw();
@@ -2039,6 +2128,9 @@ window.__UFO__ = {
   gyroOk: function(){ return gyroOkFlag; },
   gyroPermissionErrorText: gyroPermissionErrorText,
   isPlayTap: isPlayTap, version: VERSION,
+  claimAudioOwnership: claimAudioOwnership,
+  onAudioOwnerClaim: onAudioOwnerClaim,
+  isAudioMutedByOther: function(){ return audioMutedByOther; },
   edgeSwipeShouldGoBack: edgeSwipeShouldGoBack,
   aimFromOrientation: aimFromOrientation,
   yawPitchFromAim: yawPitchFromAim, calibrateGyro: calibrateGyro,

@@ -317,8 +317,32 @@ var SND_NAMES = [/* passenger dubbed pt-BR first, so the first
 function sndBuf(name){var b=(window.__SND__||{})[name];if(!b)return Promise.reject(new Error(name));var bin=atob(b),u=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return Promise.resolve(u.buffer);}
 var audio = {
   ctx:null, master:null, buffers:{}, decoding:false, ready:false, loops:{}, ambient:0,
+  /* v34: silenced = outro documento (protótipo) assumiu o
+     áudio, ou esta página está saindo. Silenciado, NADA
+     toca aqui — nem loop, nem fala, nem efeito — até um
+     toque nesta página reivindicar o áudio de volta
+     (claimAudioOwnership, chamado no audio.init de todo
+     toque). É o que impede a música desta página, viva no
+     bfcache do iPhone, de tocar por baixo da do protótipo. */
+  silenced:false, oneShots:[],
   init:function(){
-    if(this.ctx){ if(this.ctx.state==="suspended") this.ctx.resume(); return; }
+    /* todo toque aqui reivindica o áudio pra este documento
+       (e cala o outro); voltando do protótipo, é esse toque
+       que retoma a música do menu da posição salva */
+    var wasSilenced = claimAudioOwnership();
+    if(this.ctx){
+      if(!this.master){
+        /* master novo: o antigo foi desconectado ao silenciar,
+           então nenhum nó velho volta a soar */
+        this.master = this.ctx.createGain();
+        this.master.gain.value = settings.sound ? 1 : 0;
+        this.master.connect(this.ctx.destination);
+      }
+      if(this.ctx.state==="suspended") this.ctx.resume();
+      if(wasSilenced && typeof state!=="undefined" && state)
+        syncLoops();
+      return;
+    }
     var AC = window.AudioContext || window.webkitAudioContext;
     if(!AC) return;
     try{
@@ -357,7 +381,8 @@ var audio = {
     });
   },
   play:function(name,gain,loop,offset){
-    if(!this.ctx || !this.buffers[name]) return null;
+    if(this.silenced) return null;   /* v34: outro documento é o dono */
+    if(!this.ctx || !this.master || !this.buffers[name]) return null;
     try{
       var src = this.ctx.createBufferSource();
       src.buffer = this.buffers[name]; src.loop = !!loop;
@@ -422,11 +447,61 @@ var audio = {
     var self=this;
     Object.keys(this.loops).forEach(function(n){ self.stopLoop(n); });
   },
+  /* v34: mata um nó na hora (ganho zerado e desconectado
+     ANTES do stop(), igual aos loops — no iOS o stop() pode
+     atrasar e o som vaza) */
+  killNode:function(node){
+    if(!node) return;
+    try{ node.gain.gain.value=0; }catch(e){}
+    try{ node.gain.disconnect(); }catch(e){}
+    try{ node.src.disconnect(); }catch(e){}
+    try{ node.src.stop(0); }catch(e){}
+  },
+  /* v34: one-shots (ambiente, ligar câmera) rastreados pra
+     poder parar TODOS ao silenciar, não só os loops */
+  trackOneShot:function(node,onDone){
+    if(!node) return null;
+    var self=this;
+    this.oneShots.push(node);
+    node.src.onended=function(){
+      var i=self.oneShots.indexOf(node);
+      /* só conta se ainda estava rastreado: nó morto no
+         silence() não desconta do que tocar depois */
+      if(i>=0){ self.oneShots.splice(i,1); if(onDone) onDone(); }
+    };
+    return node;
+  },
+  /* v34: silencia TUDO deste documento agora: loops, fala,
+     one-shots e efeitos sintetizados (master desconectado +
+     contexto suspenso). Nada volta a soar até um toque aqui
+     reivindicar o áudio (audio.init). */
+  silence:function(){
+    this.silenced=true;
+    this.stopAllLoops();
+    this.stopVoice();
+    var shots=this.oneShots; this.oneShots=[];
+    for(var i=0;i<shots.length;i++) this.killNode(shots[i]);
+    this.ambient=0;
+    if(this.master){
+      try{ this.master.gain.value=0; }catch(e){}
+      try{ this.master.disconnect(); }catch(e){}
+      this.master=null;
+    }
+    if(this.ctx && this.ctx.state==="running"){
+      try{
+        var p=this.ctx.suspend();
+        if(p && p.catch) p.catch(function(){});
+      }catch(e){}
+    }
+  },
   ambientPlay:function(name,gain){
+    if(this.silenced) return;
     if(!this.ctx || !this.buffers[name] || this.ambient>=3) return;
     var self=this, node=this.play(name,gain,false);
     if(node){ this.ambient++;
-      node.src.onended=function(){ self.ambient=Math.max(0,self.ambient-1); }; }
+      this.trackOneShot(node,function(){
+        self.ambient=Math.max(0,self.ambient-1);
+      }); }
   },
   /* CRT power-off sound (v13, his ask: "aquele barulhinho de
      desligar a TV"), synthesized on the same unlocked master so
@@ -477,6 +552,7 @@ var audio = {
     }
   },
   playVoice:function(name,preview){
+    if(this.silenced) return false;   /* v34 */
     if(!voiceOn() || !this.ctx) return false;
     if(!this.voiceAllowed(preview)) return false;
     name = voiceFile(name);
@@ -517,6 +593,7 @@ var audio = {
      if PLAY was tapped before the buffer landed. */
   powerOnCount:0,
   playPowerOn:function(){
+    if(this.silenced) return false;   /* v34 */
     if(!this.ctx) return false;
     if(!this.buffers["ligar_camera"]){
       var self=this, askedAt=Date.now();
@@ -531,13 +608,14 @@ var audio = {
       return false;
     }
     var node=this.play("ligar_camera",0.95,false);
-    if(node) this.powerOnCount++;
+    if(node){ this.powerOnCount++; this.trackOneShot(node); }
     return !!node;
   },
   /* v23: estalinho de chiado do soluço de fita — burst curto de
      ruído filtrado + clique, bem abaixo das falas/loops */
   crackleCount:0,
   playTapeCrackle:function(){
+    if(this.silenced) return false;   /* v34 */
     if(!this.ctx || !this.master) return false;
     var ctxA=this.ctx, t0=ctxA.currentTime;
     var dur=0.13, buf=ctxA.createBuffer(1,Math.floor(ctxA.sampleRate*dur),
@@ -564,6 +642,7 @@ var audio = {
      battery is in its final levels; no different final beep. */
   beepCount:0,
   playBatteryBeep:function(){
+    if(this.silenced) return false;   /* v34 */
     if(!this.ctx || !this.master) return false;
     try{
       if(this.ctx.state==="suspended") this.ctx.resume();
@@ -582,6 +661,7 @@ var audio = {
   },
   crtOffCount:0, crtNoise:null,
   playCrtOff:function(){
+    if(this.silenced) return false;   /* v34 */
     if(!this.ctx || !this.master) return false;
     try{
       if(this.ctx.state==="suspended") this.ctx.resume();
@@ -681,6 +761,7 @@ var audio = {
      Same discreet level as playCrtOff. */
   tapeGlitchCount:0,
   playTapeGlitch:function(){
+    if(this.silenced) return false;   /* v34 */
     if(!this.ctx || !this.master) return false;
     try{
       if(this.ctx.state==="suspended") this.ctx.resume();
@@ -798,6 +879,12 @@ function desiredLoop(){
   return null;
 }
 function syncLoops(){
+  /* v34: silenciado (outro documento é o dono do áudio, ou
+     esta página está saindo) nenhum loop (re)começa aqui —
+     nem pelo frame loop, que chama syncLoops todo frame.
+     A música do menu só vai até o PLAY: poweron/loading não
+     querem loop nenhum e o jogo só quer o carro. */
+  if(audio.silenced){ audio.stopAllLoops(); return; }
   var want = desiredLoop();
   Object.keys(audio.loops).forEach(function(n){
     if(!want || n!==want.name) audio.stopLoop(n);
@@ -845,28 +932,93 @@ function takeMenuMusicResumeOffset(duration){
     return pos<0 ? pos+duration : pos;
   }catch(e){ return 0; }
 }
+/* v34: DONO DO ÁUDIO — um documento de cada vez.
+   O principal e o protótipo são páginas separadas, e no
+   iPhone a página que sai pode continuar viva no bfcache
+   com o AudioContext rodando: era assim que a música do
+   menu daqui tocava POR BAIXO do jogo do protótipo e
+   dobrava quando ele morria. Contrato, MESMA chave nos
+   dois lados:
+     localStorage["ufo-audio-owner"] =
+       JSON {"id":<id do documento>,"t":<Date.now() ms>}
+   e o mesmo aviso pelo BroadcastChannel "ufo-audio-owner".
+   Quem recebe toque reivindica (claimAudioOwnership, no
+   audio.init de todo toque); quem ouve outro reivindicar
+   cala TUDO na hora e fica calado (audio.silenced) até um
+   toque aqui reivindicar de volta. Sair da página — toque
+   em PROTÓTIPO ou pagehide — grava a posição da música do
+   menu e cala tudo antes de navegar. Voltando (bfcache),
+   continua calado: só o toque retoma, da posição salva. */
+var AUDIO_OWNER_KEY = "ufo-audio-owner";
+var audioOwnerId = "principal-" + Date.now().toString(36) + "-" +
+  Math.random().toString(36).slice(2,10);
+var audioOwnerChannel = null;
+try{
+  if(window.BroadcastChannel)
+    audioOwnerChannel = new BroadcastChannel(AUDIO_OWNER_KEY);
+}catch(e){ audioOwnerChannel = null; }
+/* aceita o aviso em qualquer formato razoável do outro lado:
+   objeto {id}/{owner}, JSON disso, ou o id puro em texto */
+function parseAudioOwner(raw){
+  if(!raw) return null;
+  if(typeof raw==="object") return raw.id || raw.owner || null;
+  try{
+    var d = JSON.parse(raw);
+    if(d && typeof d==="object") return d.id || d.owner || null;
+  }catch(e){}
+  return String(raw);
+}
+function claimAudioOwnership(){
+  var wasSilenced = !!audio.silenced;
+  audio.silenced = false;
+  var current = parseAudioOwner(store.get(AUDIO_OWNER_KEY));
+  if(current!==audioOwnerId || wasSilenced){
+    store.set(AUDIO_OWNER_KEY,
+              JSON.stringify({ id:audioOwnerId, t:Date.now() }));
+    if(audioOwnerChannel){
+      try{
+        audioOwnerChannel.postMessage(
+          { type:"claim", id:audioOwnerId, t:Date.now() });
+        /* id puro também, pra qualquer formato de ouvinte */
+        audioOwnerChannel.postMessage(audioOwnerId);
+      }catch(e){}
+    }
+  }
+  return wasSilenced;
+}
+/* cala TUDO deste documento, gravando antes onde a música
+   do menu estava (se estava tocando) pra retomar dali */
+function silenceAllAudio(){
+  saveMenuMusicPos();
+  audio.silence();
+}
+function onAudioOwnerClaim(id){
+  if(!id || id===audioOwnerId) return;   /* nosso próprio aviso */
+  silenceAllAudio();                     /* outro assumiu: cala */
+}
+if(audioOwnerChannel){
+  audioOwnerChannel.onmessage = function(e){
+    onAudioOwnerClaim(parseAudioOwner(e && e.data));
+  };
+}
 if(window.addEventListener){
-  /* sair da página com a música do menu tocando (indo pro
-     protótipo por qualquer caminho) grava onde ela estava;
-     sem música do menu tocando, não grava nem apaga nada */
+  window.addEventListener("storage", function(e){
+    if(e.key===AUDIO_OWNER_KEY)
+      onAudioOwnerClaim(parseAudioOwner(e.newValue));
+  });
+  /* sair da página por qualquer caminho (indo pro protótipo,
+     fechando, bfcache): grava a posição da música do menu e
+     para/suspende TODO o áudio antes de sumir */
   window.addEventListener("pagehide", function(){
-    saveMenuMusicPos();
+    silenceAllAudio();
   });
   /* voltando do protótipo pelo bfcache (página restaurada,
-     sem recarregar): descarta o nó velho e retoma da posição
-     que o protótipo gravou; se o contexto estiver suspenso,
-     o próximo toque (audio.init no pointerdown) destrava e a
-     música segue da posição certa */
+     sem recarregar): NÃO retoma sozinho — fica calado e só
+     o toque (audio.init -> claimAudioOwnership) retoma a
+     música do menu da posição que o protótipo gravou */
   window.addEventListener("pageshow", function(e){
     if(!e.persisted) return;
-    var sc = state.screen;
-    if(sc!=="menu" && sc!=="scores" &&
-       sc!=="settings" && sc!=="credits") return;
-    audio.stopLoop("menu_original");
-    if(audio.ctx && audio.ctx.state==="suspended"){
-      try{ audio.ctx.resume(); }catch(err){}
-    }
-    syncLoops();
+    silenceAllAudio();
   });
 }
 
@@ -2200,9 +2352,12 @@ function handleTap(p, opts){
           state.screen="settings"; syncLoops();
         }
         else if(b.name==="prototipo"){
-          /* v30: grava onde a música do menu está (+timestamp)
-             pro protótipo continuar dela, sem reiniciar */
-          saveMenuMusicPos();
+          /* v34: grava onde a música do menu está (+timestamp)
+             pro protótipo continuar dela, sem reiniciar — e
+             para/suspende TODO o áudio daqui ANTES de navegar,
+             pra esta página não ficar tocando por baixo do
+             protótipo (era a música dobrada que ele ouvia) */
+          silenceAllAudio();
           window.location.href = "prototipo/";
           return;
         }
@@ -4719,6 +4874,10 @@ window.__UFOIOS__={
   saveMenuMusicPos:saveMenuMusicPos,
   takeMenuMusicResumeOffset:takeMenuMusicResumeOffset,
   menuMusicPosKey:MENU_MUSIC_POS_KEY,
+  silenceAllAudio:silenceAllAudio,
+  claimAudioOwnership:claimAudioOwnership,
+  onAudioOwnerClaim:onAudioOwnerClaim,
+  audioOwnerId:audioOwnerId, audioOwnerKey:AUDIO_OWNER_KEY,
   gyroAlreadyOk:gyroAlreadyOk, markGyroOk:markGyroOk,
   isPlayTap:isPlayTap, version:VERSION,
   aimFromOrientation:aimFromOrientation,
